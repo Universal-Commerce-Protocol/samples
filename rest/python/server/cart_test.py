@@ -780,6 +780,13 @@ class CartIntegrationTest(IntegrationTest):
       # An update that omits discounts keeps the single warning and applied
       # entry rather than accumulating more.
       update_body = payload.model_dump(mode="json", exclude_none=True)
+      li_ids = [li.id for li in checkout.line_items]
+      for li, li_id in zip(update_body["line_items"], li_ids, strict=True):
+        li["id"] = li_id
+      for m in update_body["fulfillment"]["methods"]:
+        m["line_item_ids"] = li_ids
+        for g in m.get("groups", []):
+          g["line_item_ids"] = li_ids
       response = self.client.put(
         f"/checkout-sessions/{checkout_id}",
         headers=self._get_headers(idempotency_key="cdu_2", request_id="cdu2"),

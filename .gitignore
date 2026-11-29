@@ -8,4 +8,5 @@ uv.lock
 **/*.db-shm
 **/*.db-wal
 **/db_temp/
+**/webhook_signing_key.pem
 *.log

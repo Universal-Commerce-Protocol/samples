@@ -158,7 +158,8 @@ permanent rejection and is not retried. Retried attempts reuse the same
 
 | Flag                              | Default     | Effect                                                                                                                                                         |
 | --------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--webhook_signing_key`           | (ephemeral) | Path to a PEM private key (EC P-256 or Ed25519) to sign webhooks with. When unset, an ephemeral demo key is generated at startup and published in the profile. |
+| `--webhook_signing_key`           | (generated) | Path to a PEM private key (EC P-256 or Ed25519) to sign webhooks with. When unset, a demo key is generated in memory and published in the profile; it changes at every restart unless `--webhook_signing_key_file` opts into persisting it. |
+| `--webhook_signing_key_file`      | (empty)     | Opt-in persistence for the generated demo key: when set to a path, the demo key is written there (owner-only permissions) and reloaded on later startups, so the signing identity survives restarts. Empty (the default) keeps the demo key in memory only. |
 | `--webhook_delivery_attempts`     | `3`         | Total delivery attempts per webhook (initial attempt plus retries).                                                                                            |
 | `--webhook_retry_backoff_seconds` | `0.5`       | Delay before the first retry; doubles on each subsequent retry.                                                                                                |
 

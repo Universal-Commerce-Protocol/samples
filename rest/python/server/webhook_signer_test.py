@@ -16,10 +16,10 @@
 
 The reference server signs outbound order-event webhooks as the business
 (order.md, Webhook Signature Verification). These tests pin the key
-lifecycle: an out-of-the-box ephemeral demo key, deterministic RFC 7638
-thumbprint kids, and ``--webhook_signing_key`` loading an operator-provided
-PEM (ES256 or Ed25519). No private-key files are committed; all key material
-is generated at runtime.
+lifecycle: an out-of-the-box demo key persisted across restarts,
+deterministic RFC 7638 thumbprint kids, and ``--webhook_signing_key``
+loading an operator-provided PEM (ES256 or Ed25519). No private-key files
+are committed; all key material is generated at runtime.
 """
 
 import pathlib
@@ -52,22 +52,44 @@ class WebhookSignerTest(absltest.TestCase):
     super().setUp()
     flags.FLAGS(["test"])
     config.FLAGS.webhook_signing_key = None
+    self._default_key_file = config.FLAGS.webhook_signing_key_file
+    self._key_file = (
+      pathlib.Path(tempfile.mkdtemp()) / "webhook_signing_key.pem"
+    )
+    webhook_signer.reset()
+
+  def _opt_into_persistence(self) -> None:
+    """Point --webhook_signing_key_file at this test's temp store."""
+    config.FLAGS.webhook_signing_key_file = str(self._key_file)
     webhook_signer.reset()
 
   def tearDown(self) -> None:
     """Restore the default key configuration."""
     config.FLAGS.webhook_signing_key = None
+    config.FLAGS.webhook_signing_key_file = self._default_key_file
     webhook_signer.reset()
     super().tearDown()
 
-  def test_default_is_ephemeral_p256_singleton(self) -> None:
-    """Without the flag, one ES256 demo key is generated and reused."""
+  def test_default_is_p256_singleton(self) -> None:
+    """By default, one ES256 demo key is generated in memory and reused."""
     key1, kid1 = webhook_signer.signing_key()
     key2, kid2 = webhook_signer.signing_key()
     self.assertIsInstance(key1, ec.EllipticCurvePrivateKey)
     self.assertIs(key1, key2)
     self.assertEqual(kid1, kid2)
     self.assertNotEmpty(kid1)
+
+  def test_default_leaves_no_key_file(self) -> None:
+    """Without opting in, no key file is written anywhere.
+
+    Persistence is opt-in: with --webhook_signing_key_file at its empty
+    default, signing leaves the filesystem untouched -- in particular no
+    webhook_signing_key.pem appears in the working directory.
+    """
+    self.assertEqual(config.FLAGS.webhook_signing_key_file, "")
+    webhook_signer.signing_key()
+    self.assertFalse(self._key_file.exists())
+    self.assertFalse(pathlib.Path("webhook_signing_key.pem").exists())
 
   def test_public_jwk_matches_signing_key(self) -> None:
     """The published JWK is the signing key's public half, same kid."""
@@ -118,6 +140,70 @@ class WebhookSignerTest(absltest.TestCase):
     webhook_signer.reset()
     _, kid_second = webhook_signer.signing_key()
     self.assertEqual(kid_first, kid_second)
+
+  def test_persisted_key_survives_restarts(self) -> None:
+    """With persistence opted in, the demo key is stored and reloaded.
+
+    A restart is simulated with reset(): the cached identity is dropped
+    and signing_key() must come back with the key stored on first
+    startup, so the profile republishes the same kid and deliveries
+    signed before the restart still verify.
+    """
+    self._opt_into_persistence()
+    key1, kid1 = webhook_signer.signing_key()
+    self.assertTrue(self._key_file.exists())
+    webhook_signer.reset()
+    key2, kid2 = webhook_signer.signing_key()
+    self.assertEqual(
+      key2.private_numbers().private_value,
+      key1.private_numbers().private_value,
+    )
+    self.assertEqual(kid1, kid2)
+
+  def test_persisted_key_file_is_owner_only(self) -> None:
+    """The persisted demo key is written with 0600 permissions."""
+    self._opt_into_persistence()
+    webhook_signer.signing_key()
+    self.assertEqual(self._key_file.stat().st_mode & 0o777, 0o600)
+
+  def test_operator_key_takes_precedence_over_stored_demo_key(
+    self,
+  ) -> None:
+    """--webhook_signing_key wins over the persisted demo key.
+
+    The stored demo key is left untouched, so removing the flag returns
+    the server to the identity it published before.
+    """
+    self._opt_into_persistence()
+    demo_key, _ = webhook_signer.signing_key()
+    stored = self._key_file.read_bytes()
+    provided = ec.generate_private_key(ec.SECP256R1())
+    provided_path = self._key_file.parent / "operator.pem"
+    provided_path.write_bytes(_pem(provided))
+    config.FLAGS.webhook_signing_key = str(provided_path)
+    webhook_signer.reset()
+    key, _ = webhook_signer.signing_key()
+    self.assertEqual(
+      key.private_numbers().private_value,
+      provided.private_numbers().private_value,
+    )
+    self.assertNotEqual(
+      key.private_numbers().private_value,
+      demo_key.private_numbers().private_value,
+    )
+    self.assertEqual(self._key_file.read_bytes(), stored)
+
+  def test_corrupt_stored_key_fails_loudly(self) -> None:
+    """A stored key that cannot be loaded is never silently replaced.
+
+    Replacing it would change the published identity and break
+    verification of everything signed before the restart.
+    """
+    self._opt_into_persistence()
+    self._key_file.write_bytes(b"not a pem key")
+    webhook_signer.reset()
+    with self.assertRaises(ValueError):
+      webhook_signer.signing_key()
 
   def test_unreadable_key_file_fails_loudly(self) -> None:
     """A bad key path is a configuration error, never a silent fallback.

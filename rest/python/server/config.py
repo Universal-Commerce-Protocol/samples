@@ -104,9 +104,20 @@ try:
     None,
     "Path to a PEM private key (EC P-256 or Ed25519) used to sign outbound "
     "order-event webhooks as this business (order.md, Webhook Signature "
-    "Verification). When unset, an ephemeral demo key is generated at "
-    "startup; either way the public JWK is published in the served "
-    "profile's signing_keys[].",
+    "Verification). When unset, a demo key is generated in memory and "
+    "changes at every restart, unless --webhook_signing_key_file opts "
+    "into persisting it; either way the public JWK is published in the "
+    "served profile's signing_keys[].",
+  )
+  flags.DEFINE_string(
+    "webhook_signing_key_file",
+    "",
+    "Opt-in persistence for the generated demo webhook-signing key, used "
+    "when --webhook_signing_key is not set. When set to a path, the demo "
+    "key is created there with owner-only permissions on first startup "
+    "and reloaded on later startups, so the business keeps one "
+    "webhook-signing identity across restarts. Empty (the default) keeps "
+    "the demo key in memory only.",
   )
   flags.DEFINE_integer(
     "webhook_delivery_attempts",

@@ -22,10 +22,12 @@ including:
 - Database session management (Products and Transactions DBs).
 """
 
+from collections.abc import AsyncGenerator
 import logging
 import re
-from collections.abc import AsyncGenerator
+import time
 from typing import Annotated
+from urllib.parse import urlsplit
 
 import config
 import db
@@ -36,6 +38,7 @@ from fastapi import Depends
 from fastapi import Header
 from fastapi import HTTPException
 from fastapi import Request
+import httpx
 from pydantic import BaseModel
 from services.cart_service import CartService
 from services.checkout_service import CheckoutService
@@ -45,6 +48,15 @@ import ucp_signing
 from ucp_version import parse_ucp_version
 
 logger = logging.getLogger(__name__)
+
+_PROFILE_URL_RE = re.compile(r'(?:^|[;\s,])profile="([^"]+)"')
+_PROFILE_VERSION_CACHE_TTL_SECONDS = 60.0
+_PROFILE_VERSION_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def clear_profile_version_cache() -> None:
+  """Clear cached UCP-Agent profile versions (for tests)."""
+  _PROFILE_VERSION_CACHE.clear()
 
 
 class CommonHeaders(BaseModel):
@@ -178,6 +190,68 @@ async def common_headers(
   )
 
 
+async def _fetch_agent_profile_version(profile_url: str) -> str | None:
+  """Fetch and cache `ucp.version` from the platform's UCP-Agent profile.
+
+  Returns the declared version string when the profile is reachable and
+  carries a non-blank string `ucp.version`, or None when the URL is
+  malformed, unreachable, or omits `ucp.version`.
+  """
+  cached = _PROFILE_VERSION_CACHE.get(profile_url)
+  if cached and cached[0] > time.monotonic():
+    return cached[1]
+
+  try:
+    parsed = urlsplit(profile_url)
+    _ = parsed.port
+  except ValueError:
+    logger.warning("Ignoring malformed UCP-Agent profile URL: %r", profile_url)
+    return None
+  if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    logger.warning(
+      "Ignoring unsupported UCP-Agent profile URL: %r", profile_url
+    )
+    return None
+
+  try:
+    async with httpx.AsyncClient(follow_redirects=False) as client:
+      response = await client.get(profile_url, timeout=2.0)
+  except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+    logger.warning(
+      "Could not fetch UCP-Agent profile %s for version negotiation: %s",
+      profile_url,
+      exc,
+    )
+    return None
+
+  if response.status_code != 200:
+    logger.warning(
+      "UCP-Agent profile %s returned HTTP %d during version negotiation",
+      profile_url,
+      response.status_code,
+    )
+    return None
+
+  try:
+    document = response.json()
+  except (ValueError, RecursionError) as exc:
+    logger.warning(
+      "UCP-Agent profile %s is not valid JSON: %s", profile_url, exc
+    )
+    return None
+
+  ucp = document.get("ucp") if isinstance(document, dict) else None
+  version = ucp.get("version") if isinstance(ucp, dict) else None
+  if not isinstance(version, str) or not version.strip():
+    return None
+
+  _PROFILE_VERSION_CACHE[profile_url] = (
+    time.monotonic() + _PROFILE_VERSION_CACHE_TTL_SECONDS,
+    version,
+  )
+  return version
+
+
 async def validate_ucp_headers(ucp_agent: str):
   """Validate UCP headers and version negotiation."""
   server_version = config.get_server_version()
@@ -186,29 +260,34 @@ async def validate_ucp_headers(ucp_agent: str):
   except UcpVersionError as exc:
     raise UcpError("Server version configuration is invalid") from exc
 
-  # Default to server version if UCP-Agent omits version=.
-  agent_version = server_version
-  agent_date = server_date
+  # Per overview/index.md (Request-Time Validation), the platform declares its
+  # protocol version via `ucp.version` in the profile referenced by
+  # `UCP-Agent: profile="<uri>"`. Fall back to the legacy `version=` header
+  # parameter when no profile version could be fetched, and otherwise default
+  # to the server version.
+  agent_version: str | None = None
+  profile_match = _PROFILE_URL_RE.search(ucp_agent)
+  if profile_match:
+    agent_version = await _fetch_agent_profile_version(profile_match.group(1))
 
-  # Use regex to extract version more robustly.
-  # We look for 'version=' either at the start or after a semicolon,
-  # allowing for whitespace.
-  # Matches: version="2026-01-23" or version=2026-01-23
-  match = re.search(
-    r"(?:^|;)\s*version=(?:\"([^\"]+)\"|([^;]+))", ucp_agent, re.IGNORECASE
-  )
-  if match:
-    # Group 1 is quoted value, Group 2 is unquoted value
-    agent_version = (match.group(1) or match.group(2)).strip()
-    agent_date = parse_ucp_version(agent_version)
+  if agent_version is None:
+    version_match = re.search(
+      r"(?:^|;)\s*version=(?:\"([^\"]+)\"|([^;]+))", ucp_agent, re.IGNORECASE
+    )
+    if version_match:
+      agent_version = (version_match.group(1) or version_match.group(2)).strip()
 
+  if agent_version is None:
+    return
+
+  agent_date = parse_ucp_version(agent_version)
   if agent_date > server_date:
     raise UcpVersionError(
       message=(
         f"Version {agent_version} is not supported. This merchant"
         f" implements version {server_version}."
       ),
-      code="VERSION_UNSUPPORTED",
+      code="version_unsupported",
       status_code=422,
     )
 

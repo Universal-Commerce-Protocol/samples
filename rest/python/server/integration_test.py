@@ -188,8 +188,9 @@ class IntegrationTest(absltest.TestCase):
 
   def tearDown(self) -> None:
     """Clean up the test environment."""
-    # Clear overrides
+    # Clear overrides and caches
     app.dependency_overrides.clear()
+    dependencies.clear_profile_version_cache()
 
     # Dispose engines
     async def dispose_engines() -> None:
@@ -2011,7 +2012,7 @@ class IntegrationTest(absltest.TestCase):
         messages=[
           UcpMessageError(
             type=MessageType.ERROR,
-            code="VERSION_UNSUPPORTED",
+            code="version_unsupported",
             content=(
               f"Version {unsupported_version} is not supported. This merchant"
               f" implements version {app.version}."
@@ -2021,6 +2022,111 @@ class IntegrationTest(absltest.TestCase):
         ],
       )
       self.assertEqual(UcpErrorResponse.model_validate(data), expected)
+
+  def test_version_negotiation_via_agent_profile(self) -> None:
+    """Version negotiation reads ucp.version from the UCP-Agent profile."""
+    compatible_url = "https://agent.example/profiles/compatible.json"
+    unsupported_url = "https://agent.example/profiles/unsupported.json"
+    invalid_url = "https://agent.example/profiles/invalid.json"
+    unsupported_version = "2099-01-01"
+
+    with self.client, respx.mock:
+      respx.get(compatible_url).respond(
+        200,
+        json={
+          "ucp": {
+            "version": app.version,
+            "services": {},
+            "capabilities": {},
+            "payment_handlers": {},
+          }
+        },
+      )
+      respx.get(unsupported_url).respond(
+        200,
+        json={
+          "ucp": {
+            "version": unsupported_version,
+            "services": {},
+            "capabilities": {},
+            "payment_handlers": {},
+          }
+        },
+      )
+      respx.get(invalid_url).respond(
+        200,
+        json={
+          "ucp": {
+            "version": "not-a-date",
+            "services": {},
+            "capabilities": {},
+            "payment_handlers": {},
+          }
+        },
+      )
+
+      payload = self._create_checkout_payload(
+        "test_profile_version", [("rose", "Red Rose", 1000, 1)]
+      ).model_dump(mode="json", exclude_none=True)
+
+      # 1. Compatible version declared in the profile succeeds.
+      headers = self._get_headers(idempotency_key="pv_1", request_id="pv_1")
+      headers["UCP-Agent"] = f'profile="{compatible_url}"'
+      ok_resp = self.client.post(
+        "/checkout-sessions", headers=headers, json=payload
+      )
+      self.assertEqual(ok_resp.status_code, 201, ok_resp.text)
+      self.assertEqual(ok_resp.json()["ucp"]["version"], app.version)
+
+      # 2. Unsupported future version in the profile is rejected with 422
+      # and lowercase `version_unsupported` (overview/index.md).
+      headers = self._get_headers(idempotency_key="pv_2", request_id="pv_2")
+      headers["UCP-Agent"] = f'profile="{unsupported_url}"'
+      bad_resp = self.client.post(
+        "/checkout-sessions", headers=headers, json=payload
+      )
+      self.assertEqual(bad_resp.status_code, 422, bad_resp.text)
+      expected = UcpErrorResponse(
+        ucp={"version": app.version, "status": "error"},
+        messages=[
+          UcpMessageError(
+            type=MessageType.ERROR,
+            code="version_unsupported",
+            content=(
+              f"Version {unsupported_version} is not supported. This merchant"
+              f" implements version {app.version}."
+            ),
+            severity=ErrorSeverity.UNRECOVERABLE,
+          )
+        ],
+      )
+      self.assertEqual(
+        UcpErrorResponse.model_validate(bad_resp.json()), expected
+      )
+
+      # 3. Profile version takes precedence over a legacy version= parameter.
+      headers = self._get_headers(idempotency_key="pv_3", request_id="pv_3")
+      headers["UCP-Agent"] = (
+        f'profile="{unsupported_url}"; version="{app.version}"'
+      )
+      override_resp = self.client.post(
+        "/checkout-sessions", headers=headers, json=payload
+      )
+      self.assertEqual(override_resp.status_code, 422, override_resp.text)
+      self.assertEqual(
+        override_resp.json()["messages"][0]["code"], "version_unsupported"
+      )
+
+      # 4. Malformed version string in the profile returns 422.
+      headers = self._get_headers(idempotency_key="pv_4", request_id="pv_4")
+      headers["UCP-Agent"] = f'profile="{invalid_url}"'
+      invalid_resp = self.client.post(
+        "/checkout-sessions", headers=headers, json=payload
+      )
+      self.assertEqual(invalid_resp.status_code, 422, invalid_resp.text)
+      self.assertEqual(
+        invalid_resp.json()["messages"][0]["code"], "VERSION_INVALID_FORMAT"
+      )
 
   def test_profile_includes_cache_control_header(self) -> None:
     """Profiles must be served cacheable (overview.md, profile caching).

@@ -1450,5 +1450,378 @@ class ParseParenDepthTest(absltest.TestCase):
     self.assertTrue(parsed is None or not parsed["sig1"]["components"])
 
 
+class KeyRotationRefreshTest(absltest.TestCase):
+  """Fetching Rule 6: force-refresh cached profile once per TTL floor/origin."""
+
+  PROFILE = "https://agent.example/.well-known/ucp"
+  TARGET = "https://merchant.example/checkout-sessions"
+  BODY = b'{"line_items":[]}'
+
+  def setUp(self) -> None:
+    """Clear cache state and generate two distinct P-256 signing keys."""
+    super().setUp()
+    signing.clear_key_cache()
+    self.key_v1 = ec.generate_private_key(ec.SECP256R1())
+    self.jwk_v1 = signing.jwk_from_public_key(self.key_v1.public_key(), "k1")
+    self.key_v2 = ec.generate_private_key(ec.SECP256R1())
+    self.jwk_v2 = signing.jwk_from_public_key(self.key_v2.public_key(), "k2")
+
+  def tearDown(self) -> None:
+    """Reset module-level caches after each test."""
+    signing.clear_key_cache()
+    super().tearDown()
+
+  def _signed_headers(
+    self, key, kid: str, profile_url: str = PROFILE
+  ) -> dict[str, str]:
+    """Build lowercase signed request headers for profile verification."""
+    base_headers = {
+      "UCP-Agent": f'profile="{profile_url}"',
+      "Idempotency-Key": "idem-1",
+      "Content-Type": "application/json",
+    }
+    add = signing.sign_request(
+      key, kid, "POST", self.TARGET, base_headers, self.BODY
+    )
+    return {k.lower(): v for k, v in {**base_headers, **add}.items()}
+
+  def _with_transport(self, handler):
+    """Context manager installing a mocked httpx transport on ``signing``."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _cm():
+      real_client = httpx.AsyncClient
+
+      def factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        kwargs.pop("follow_redirects", None)
+        return real_client(*args, follow_redirects=False, **kwargs)
+
+      signing.httpx.AsyncClient = factory
+      try:
+        yield
+      finally:
+        signing.httpx.AsyncClient = real_client
+
+    return _cm()
+
+  def _verify(self, headers: dict[str, str], profile_url: str = PROFILE) -> str:
+    """Run ``verify_request_from_profile`` synchronously for a test case."""
+    import asyncio
+
+    return asyncio.run(
+      signing.verify_request_from_profile(
+        "POST",
+        "merchant.example",
+        "/checkout-sessions",
+        "",
+        headers,
+        self.BODY,
+        profile_url,
+        allow_insecure=True,
+      )
+    )
+
+  def test_rotated_kid_triggers_single_refetch_and_verifies(self) -> None:
+    """A rotated kid against a warm cache re-fetches once and verifies."""
+    published = [self.jwk_v1]
+    fetches: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      fetches.append(str(req.url))
+      return httpx.Response(200, json={"signing_keys": list(published)})
+
+    with self._with_transport(handler):
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v1, "k1")), "k1"
+      )
+      self.assertEqual(len(fetches), 1)
+
+      # Signer rotates to k2 while k1's 300s cache entry is still fresh.
+      published.append(self.jwk_v2)
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v2, "k2")), "k2"
+      )
+      self.assertEqual(len(fetches), 2)
+
+      # Subsequent k2 requests hit the updated cache without another fetch.
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v2, "k2")), "k2"
+      )
+      self.assertEqual(len(fetches), 2)
+
+  def test_unknown_kid_spam_capped_at_one_forced_refresh_per_floor(
+    self,
+  ) -> None:
+    """Multiple unknown kids within 60s trigger at most one forced refresh."""
+    from unittest import mock
+
+    now = 1_700_000_000.0
+    published = [self.jwk_v1]
+    fetches = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      del req
+      nonlocal fetches
+      fetches += 1
+      return httpx.Response(200, json={"signing_keys": list(published)})
+
+    with (
+      self._with_transport(handler),
+      mock.patch.object(signing.time, "time", side_effect=lambda: now),
+    ):
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v1, "k1")), "k1"
+      )
+      self.assertEqual(fetches, 1)
+
+      # Five attacker requests with distinct unknown kids arrive within 60s.
+      now += 5.0
+      for i in range(5):
+        attacker = ec.generate_private_key(ec.SECP256R1())
+        with self.assertRaises(signing.SignatureError) as ctx:
+          self._verify(self._signed_headers(attacker, f"attacker-{i}"))
+        self.assertEqual(ctx.exception.code, "key_not_found")
+        now += 1.0
+
+      # Exactly one forced refresh ran across all five unknown-kid failures.
+      self.assertEqual(fetches, 2)
+
+      # Once the 60s TTL floor elapses (still inside the 300s cache TTL), a
+      # legitimate rotation can force-refresh again.
+      now += 60.0
+      published.append(self.jwk_v2)
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v2, "k2")), "k2"
+      )
+      self.assertEqual(fetches, 3)
+
+  def test_per_origin_rate_limit_shared_across_paths_and_host_spellings(
+    self,
+  ) -> None:
+    """Different paths on the same origin share the 60s refresh budget."""
+    url_a = "https://agent.example/profiles/a"
+    url_b = "https://agent.example/profiles/b"
+    url_c = "https://AGENT.EXAMPLE:443/profiles/c"
+    other_origin = "https://other.example/profiles/a"
+    fetches: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      fetches.append(str(req.url))
+      if req.url.host == "other.example":
+        return httpx.Response(
+          200, json={"signing_keys": [self.jwk_v1, self.jwk_v2]}
+        )
+      return httpx.Response(200, json={"signing_keys": [self.jwk_v1]})
+
+    with self._with_transport(handler):
+      # Warm the cache for three URLs on agent.example and one on other.example.
+      for url in (url_a, url_b, url_c, other_origin):
+        self.assertEqual(
+          self._verify(self._signed_headers(self.key_v1, "k1", url), url), "k1"
+        )
+      self.assertEqual(len(fetches), 4)
+
+      # Unknown kid on url_a spends agent.example's 60s refresh budget.
+      with self.assertRaises(signing.SignatureError) as ctx:
+        self._verify(self._signed_headers(self.key_v2, "k2", url_a), url_a)
+      self.assertEqual(ctx.exception.code, "key_not_found")
+      self.assertEqual(len(fetches), 5)
+
+      # url_b and url_c share agent.example's origin and must not re-fetch.
+      for url in (url_b, url_c):
+        with self.assertRaises(signing.SignatureError) as ctx:
+          self._verify(self._signed_headers(self.key_v2, "k2", url), url)
+        self.assertEqual(ctx.exception.code, "key_not_found")
+      self.assertEqual(len(fetches), 5)
+
+      # A distinct origin has its own independent refresh budget.
+      signing._KEY_CACHE[other_origin] = (time.time() + 300, [self.jwk_v1])
+      self.assertEqual(
+        self._verify(
+          self._signed_headers(self.key_v2, "k2", other_origin), other_origin
+        ),
+        "k2",
+      )
+      self.assertEqual(len(fetches), 6)
+
+  def test_cold_cache_unknown_kid_fetches_once_without_burning_floor(
+    self,
+  ) -> None:
+    """A cold-cache miss with an unknown kid does not immediately re-fetch."""
+    published = [self.jwk_v1]
+    fetches = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      del req
+      nonlocal fetches
+      fetches += 1
+      return httpx.Response(200, json={"signing_keys": list(published)})
+
+    with self._with_transport(handler):
+      attacker = ec.generate_private_key(ec.SECP256R1())
+      with self.assertRaises(signing.SignatureError) as ctx:
+        self._verify(self._signed_headers(attacker, "nonexistent"))
+      self.assertEqual(ctx.exception.code, "key_not_found")
+      # Only the initial cache-miss fetch ran; no redundant second fetch, and
+      # the origin's forced-refresh budget remains intact for a real rotation.
+      self.assertEqual(fetches, 1)
+
+      published.append(self.jwk_v2)
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v2, "k2")), "k2"
+      )
+      self.assertEqual(fetches, 2)
+
+  def test_transient_fetch_error_preserves_cached_keys_and_rate_limits(
+    self,
+  ) -> None:
+    """A failed refresh keeps existing cached keys and enforces the 60s cap."""
+    healthy = True
+    fetches = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      del req
+      nonlocal fetches
+      fetches += 1
+      if not healthy:
+        return httpx.Response(503, text="upstream unavailable")
+      return httpx.Response(200, json={"signing_keys": [self.jwk_v1]})
+
+    with self._with_transport(handler):
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v1, "k1")), "k1"
+      )
+      self.assertEqual(fetches, 1)
+
+      # Profile endpoint suffers a 503 outage during an unknown-kid refresh.
+      healthy = False
+      with self.assertRaises(signing.SignatureError) as ctx:
+        self._verify(self._signed_headers(self.key_v2, "k2"))
+      self.assertEqual(ctx.exception.code, "profile_unreachable")
+      self.assertEqual(fetches, 2)
+
+      # Existing cached key k1 was not evicted and still verifies from cache.
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v1, "k1")), "k1"
+      )
+      self.assertEqual(fetches, 2)
+
+      # Further unknown-kid attempts within 60s do not hammer the 503 origin.
+      attacker = ec.generate_private_key(ec.SECP256R1())
+      with self.assertRaises(signing.SignatureError) as ctx:
+        self._verify(self._signed_headers(attacker, "other-unknown"))
+      self.assertEqual(ctx.exception.code, "key_not_found")
+      self.assertEqual(fetches, 2)
+
+  def test_concurrent_rotation_burst_coalesces_to_single_refetch(self) -> None:
+    """Concurrent requests with a rotated kid share one in-flight refresh."""
+    import asyncio
+
+    published = [self.jwk_v1]
+    fetches = 0
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+      del req
+      nonlocal fetches
+      fetches += 1
+      await asyncio.sleep(0.01)
+      return httpx.Response(200, json={"signing_keys": list(published)})
+
+    with self._with_transport(handler):
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v1, "k1")), "k1"
+      )
+      self.assertEqual(fetches, 1)
+
+      published.append(self.jwk_v2)
+
+      async def burst() -> list[str]:
+        return await asyncio.gather(
+          *(
+            signing.verify_request_from_profile(
+              "POST",
+              "merchant.example",
+              "/checkout-sessions",
+              "",
+              self._signed_headers(self.key_v2, "k2"),
+              self.BODY,
+              self.PROFILE,
+              allow_insecure=True,
+            )
+            for _ in range(8)
+          )
+        )
+
+      results = asyncio.run(burst())
+      self.assertEqual(results, ["k2"] * 8)
+      self.assertEqual(fetches, 2)
+
+  def test_multi_signature_unknown_kid_not_masked_by_later_skipped_label(
+    self,
+  ) -> None:
+    """An unknown-kid candidate triggers refresh even if a later label skips."""
+    published = [self.jwk_v1]
+    fetches = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      del req
+      nonlocal fetches
+      fetches += 1
+      return httpx.Response(200, json={"signing_keys": list(published)})
+
+    with self._with_transport(handler):
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v1, "k1")), "k1"
+      )
+      published.append(self.jwk_v2)
+      headers = self._signed_headers(self.key_v2, "k2")
+      # Append a second signature carrying an unhandled tag, which would
+      # otherwise overwrite last_error with signature_invalid.
+      headers["signature-input"] += ', sig2=("@method");keyid="x";tag="other"'
+      headers["signature"] += ", sig2=:AAAA:"
+      self.assertEqual(self._verify(headers), "k2")
+      self.assertEqual(fetches, 2)
+
+  def test_missing_keyid_does_not_trigger_forced_refresh(self) -> None:
+    """A signature omitting keyid can never match a key and skips re-fetch."""
+    fetches = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+      del req
+      nonlocal fetches
+      fetches += 1
+      return httpx.Response(200, json={"signing_keys": [self.jwk_v1]})
+
+    with self._with_transport(handler):
+      self.assertEqual(
+        self._verify(self._signed_headers(self.key_v1, "k1")), "k1"
+      )
+      self.assertEqual(fetches, 1)
+      headers = {
+        "ucp-agent": f'profile="{self.PROFILE}"',
+        "signature-input": 'sig1=("@method" "@authority" "@path" "ucp-agent")',
+        "signature": "sig1=:AAAA:",
+      }
+      with self.assertRaises(signing.SignatureError) as ctx:
+        import asyncio
+
+        asyncio.run(
+          signing.verify_request_from_profile(
+            "GET",
+            "merchant.example",
+            "/p",
+            "",
+            headers,
+            b"",
+            self.PROFILE,
+            allow_insecure=True,
+          )
+        )
+      self.assertEqual(ctx.exception.code, "key_not_found")
+      self.assertEqual(fetches, 1)
+
+
 if __name__ == "__main__":
   absltest.main()

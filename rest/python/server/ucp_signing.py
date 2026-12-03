@@ -31,6 +31,7 @@ deliberately small and readable so it can double as a reference for
 implementers building their own UCP signature layer.
 """
 
+import asyncio
 import base64
 import hashlib
 import ipaddress
@@ -51,7 +52,12 @@ logger = logging.getLogger(__name__)
 
 # Public keys resolved from a signer profile are cached for this many seconds.
 _KEY_CACHE_TTL_SECONDS = 300
+# Minimum TTL floor (overview/index.md, Fetching Rules 4 and 6); caps forced
+# refreshes on an unknown kid to at most once per floor window per origin.
+_KEY_CACHE_TTL_FLOOR_SECONDS = 60
 _KEY_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_ORIGIN_REFRESH_UNTIL: dict[tuple[str, str, int], float] = {}
+_INFLIGHT_FETCHES: dict[tuple[str, bool], asyncio.Task[list[dict]]] = {}
 
 # Curve -> (JWA algorithm name, coordinate byte length). ES384 is intentionally
 # omitted: the spec lists it as OPTIONAL and the baseline every verifier MUST
@@ -602,7 +608,7 @@ def _sig_capable(jwk: dict) -> bool:
   return isinstance(key_ops, list) and "verify" in key_ops
 
 
-def verify_request(
+def _verify_request(
   method: str,
   authority: str,
   path: str,
@@ -610,41 +616,29 @@ def verify_request(
   headers: dict,
   body: bytes,
   keys: list[dict],
-) -> str:
-  """Verify the signatures on an inbound UCP request.
-
-  A request is accepted when at least one carried signature fully verifies;
-  it is rejected only when every candidate signature is skipped or fails.
-
-  Args:
-    method: HTTP method.
-    authority: Target authority (host, optionally with port).
-    path: Request path without query.
-    query: Raw query string (without a leading ``?``); empty when absent.
-    headers: Case-insensitive request headers.
-    body: Raw request body bytes.
-    keys: The signer's published JWKs.
-
-  Returns:
-    The ``keyid`` of the signature that verified.
-
-  Raises:
-    SignatureError: With the appropriate UCP code when no signature verifies.
-
-  """
+) -> tuple[str, SignatureError | None, bool]:
+  """Run candidate signature verification and report unknown-``kid`` misses."""
   sig_input = parse_signature_input(headers.get("signature-input", ""))
   sigs = parse_signature(headers.get("signature", ""))
   if not sig_input or not sigs:
-    raise SignatureError(
-      "signature_missing", 401, "Missing Signature-Input or Signature header"
+    return (
+      "",
+      SignatureError(
+        "signature_missing", 401, "Missing Signature-Input or Signature header"
+      ),
+      False,
     )
 
   has_body = bool(body)
   if has_body:
     digest_header = headers.get("content-digest")
     if not digest_header or not content_digest_matches(digest_header, body):
-      raise SignatureError(
-        "digest_mismatch", 400, "Content-Digest does not match the body"
+      return (
+        "",
+        SignatureError(
+          "digest_mismatch", 400, "Content-Digest does not match the body"
+        ),
+        False,
       )
 
   required = required_components(method, bool(query), headers, has_body)
@@ -684,6 +678,7 @@ def verify_request(
   last_error = SignatureError(
     "signature_invalid", 401, "No valid signature found"
   )
+  saw_unknown_kid = False
   for label, desc in sig_input.items():
     signature = sigs.get(label)
     if signature is None:
@@ -734,6 +729,11 @@ def verify_request(
     keyid = desc["params"].get("keyid")
     jwk = keys_by_kid.get(keyid)
     if jwk is None:
+      # A Signature-Input that omits keyid reads as None and can never match a
+      # conformant published key (kid is a string), so only a string keyid
+      # signals a potential key rotation worth re-fetching the profile for.
+      if isinstance(keyid, str):
+        saw_unknown_kid = True
       last_error = SignatureError(
         "key_not_found", 401, f"No published key with kid={keyid!r}"
       )
@@ -766,8 +766,46 @@ def verify_request(
     except SignatureError as exc:
       last_error = exc
       continue
-    return keyid
-  raise last_error
+    return keyid, None, False
+  return "", last_error, saw_unknown_kid
+
+
+def verify_request(
+  method: str,
+  authority: str,
+  path: str,
+  query: str,
+  headers: dict,
+  body: bytes,
+  keys: list[dict],
+) -> str:
+  """Verify the signatures on an inbound UCP request.
+
+  A request is accepted when at least one carried signature fully verifies;
+  it is rejected only when every candidate signature is skipped or fails.
+
+  Args:
+    method: HTTP method.
+    authority: Target authority (host, optionally with port).
+    path: Request path without query.
+    query: Raw query string (without a leading ``?``); empty when absent.
+    headers: Case-insensitive request headers.
+    body: Raw request body bytes.
+    keys: The signer's published JWKs.
+
+  Returns:
+    The ``keyid`` of the signature that verified.
+
+  Raises:
+    SignatureError: With the appropriate UCP code when no signature verifies.
+
+  """
+  keyid, error, _ = _verify_request(
+    method, authority, path, query, headers, body, keys
+  )
+  if error is not None:
+    raise error
+  return keyid
 
 
 def sign_request(
@@ -871,8 +909,35 @@ def _raw_sign(private_key, base: bytes) -> bytes:
 
 
 def clear_key_cache() -> None:
-  """Empty the resolved-key cache (used by tests)."""
+  """Empty the resolved-key cache and per-origin refresh state (for tests)."""
   _KEY_CACHE.clear()
+  _ORIGIN_REFRESH_UNTIL.clear()
+  _INFLIGHT_FETCHES.clear()
+
+
+def _profile_origin(url: str) -> tuple[str, str, int] | None:
+  """Return the normalized ``(scheme, host, port)`` origin of ``url``."""
+  try:
+    split = urlsplit(url)
+    port = split.port
+  except ValueError:
+    return None
+  scheme = split.scheme.lower()
+  host = split.hostname
+  if (
+    scheme not in ("https", "http")
+    or not host
+    or split.username
+    or split.password
+  ):
+    return None
+  try:
+    host = str(ipaddress.ip_address(host))
+  except ValueError:
+    host = host.rstrip(".")
+  if port is None:
+    port = 443 if scheme == "https" else 80
+  return (scheme, host, port)
 
 
 def _assert_profile_url_allowed(url: str, allow_insecure: bool) -> None:
@@ -949,30 +1014,10 @@ def _assert_profile_url_allowed(url: str, allow_insecure: bool) -> None:
       )
 
 
-async def fetch_signing_keys(
-  profile_url: str, *, allow_insecure: bool = False
+async def _fetch_and_cache_keys(
+  profile_url: str, allow_insecure: bool
 ) -> list[dict]:
-  """Fetch and cache a signer's published signing keys from its UCP profile.
-
-  Reads the top-level ``signing_keys[]`` of the document behind the
-  ``UCP-Agent`` profile URL.
-
-  Args:
-    profile_url: The signer's profile URL from the ``UCP-Agent`` header.
-    allow_insecure: Permit ``http`` and loopback hosts for demos/CI.
-
-  Returns:
-    The list of JWKs published by the signer.
-
-  Raises:
-    SignatureError: ``invalid_profile_url`` / ``profile_unreachable`` /
-      ``profile_malformed`` per the failure.
-
-  """
-  cached = _KEY_CACHE.get(profile_url)
-  if cached and cached[0] > time.time():
-    return cached[1]
-
+  """Fetch ``profile_url``, validate its keys, and update ``_KEY_CACHE``."""
   _assert_profile_url_allowed(profile_url, allow_insecure)
   # httpx reads the proxy variables of the environment when the client is
   # built, so a malformed one raises here. That is a fault of the operator,
@@ -1019,6 +1064,127 @@ async def fetch_signing_keys(
     )
   _KEY_CACHE[profile_url] = (time.time() + _KEY_CACHE_TTL_SECONDS, keys)
   return keys
+
+
+async def fetch_signing_keys(
+  profile_url: str,
+  *,
+  allow_insecure: bool = False,
+  force_refresh: bool = False,
+) -> list[dict]:
+  """Fetch and cache a signer's published signing keys from its UCP profile.
+
+  Reads the top-level ``signing_keys[]`` of the document behind the
+  ``UCP-Agent`` profile URL. When ``force_refresh`` is True (``overview.md``,
+  Fetching Rule 6), a fresh cache entry is bypassed at most once per
+  ``_KEY_CACHE_TTL_FLOOR_SECONDS`` per origin; while an origin is within that
+  floor window, the cached keys are returned without a network request.
+  Existing cached keys are never evicted before a replacement fetch succeeds.
+
+  Args:
+    profile_url: The signer's profile URL from the ``UCP-Agent`` header.
+    allow_insecure: Permit ``http`` and loopback hosts for demos/CI.
+    force_refresh: Re-fetch a cached profile once when key lookup missed,
+      capped at once per TTL floor per origin.
+
+  Returns:
+    The list of JWKs published by the signer.
+
+  Raises:
+    SignatureError: ``invalid_profile_url`` / ``profile_unreachable`` /
+      ``profile_malformed`` per the failure.
+
+  """
+  now = time.time()
+  cached = _KEY_CACHE.get(profile_url)
+  is_fresh = cached is not None and cached[0] > now
+  if is_fresh and not force_refresh:
+    return cached[1]
+
+  inflight_key = (profile_url, allow_insecure)
+  inflight = _INFLIGHT_FETCHES.get(inflight_key)
+  if inflight is not None:
+    return await asyncio.shield(inflight)
+
+  if is_fresh and force_refresh:
+    origin = _profile_origin(profile_url)
+    if origin is not None:
+      if _ORIGIN_REFRESH_UNTIL.get(origin, 0.0) > now:
+        return cached[1]
+      # Claim the per-origin refresh slot before awaiting I/O so concurrent
+      # unknown-kid bursts and failing endpoints cannot amplify outbound load.
+      _ORIGIN_REFRESH_UNTIL[origin] = now + _KEY_CACHE_TTL_FLOOR_SECONDS
+
+  async def _run() -> list[dict]:
+    try:
+      return await _fetch_and_cache_keys(profile_url, allow_insecure)
+    finally:
+      _INFLIGHT_FETCHES.pop(inflight_key, None)
+
+  task = asyncio.create_task(_run())
+  task.add_done_callback(
+    lambda done: done.exception() if not done.cancelled() else None
+  )
+  _INFLIGHT_FETCHES[inflight_key] = task
+  return await asyncio.shield(task)
+
+
+async def verify_request_from_profile(
+  method: str,
+  authority: str,
+  path: str,
+  query: str,
+  headers: dict,
+  body: bytes,
+  profile_url: str,
+  *,
+  allow_insecure: bool = False,
+) -> str:
+  """Resolve ``profile_url``'s keys and verify an inbound UCP request.
+
+  Implements Fetching Rule 6 (``overview/index.md``): when verification against
+  a cached profile fails with an unknown ``kid``, force-refreshes the cached
+  profile once -- capped at once per ``_KEY_CACHE_TTL_FLOOR_SECONDS`` per
+  origin -- and retries verification against the refreshed key set.
+
+  Args:
+    method: HTTP method.
+    authority: Target authority (host, optionally with port).
+    path: Request path without query.
+    query: Raw query string (without a leading ``?``); empty when absent.
+    headers: Case-insensitive request headers.
+    body: Raw request body bytes.
+    profile_url: The signer's profile URL from the ``UCP-Agent`` header.
+    allow_insecure: Permit ``http`` and loopback hosts for demos/CI.
+
+  Returns:
+    The ``keyid`` of the signature that verified.
+
+  Raises:
+    SignatureError: With the appropriate UCP code when key resolution or
+      signature verification fails.
+
+  """
+  cached = _KEY_CACHE.get(profile_url)
+  cached_keys = (
+    cached[1] if cached is not None and cached[0] > time.time() else None
+  )
+  keys = await fetch_signing_keys(profile_url, allow_insecure=allow_insecure)
+  keyid, error, saw_unknown_kid = _verify_request(
+    method, authority, path, query, headers, body, keys
+  )
+  if error is None:
+    return keyid
+  if keys is not cached_keys or not saw_unknown_kid:
+    raise error
+  refreshed = await fetch_signing_keys(
+    profile_url, allow_insecure=allow_insecure, force_refresh=True
+  )
+  if refreshed is keys:
+    raise error
+  return verify_request(
+    method, authority, path, query, headers, body, refreshed
+  )
 
 
 def _extract_keys(document: dict) -> list[dict]:

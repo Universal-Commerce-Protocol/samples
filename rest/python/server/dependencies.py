@@ -23,11 +23,11 @@ including:
 """
 
 from collections.abc import AsyncGenerator
+import ipaddress
 import logging
 import re
 import time
 from typing import Annotated
-from urllib.parse import urlsplit
 
 import config
 import db
@@ -51,12 +51,48 @@ logger = logging.getLogger(__name__)
 
 _PROFILE_URL_RE = re.compile(r'(?:^|[;\s,])profile="([^"]+)"')
 _PROFILE_VERSION_CACHE_TTL_SECONDS = 60.0
-_PROFILE_VERSION_CACHE: dict[str, tuple[float, str]] = {}
+_PROFILE_VERSION_NEGATIVE_CACHE_TTL_SECONDS = 15.0
+_PROFILE_VERSION_CACHE_MAX_ENTRIES = 256
+_PROFILE_VERSION_CACHE: dict[
+  tuple[str, bool, bool], tuple[float, str | None]
+] = {}
 
 
 def clear_profile_version_cache() -> None:
   """Clear cached UCP-Agent profile versions (for tests)."""
   _PROFILE_VERSION_CACHE.clear()
+
+
+def _cache_profile_version(
+  key: tuple[str, bool, bool], version: str | None, ttl: float
+) -> None:
+  """Store a positive or negative profile version entry in the bounded cache."""
+  now = time.monotonic()
+  if (
+    key not in _PROFILE_VERSION_CACHE
+    and len(_PROFILE_VERSION_CACHE) >= _PROFILE_VERSION_CACHE_MAX_ENTRIES
+  ):
+    expired = [
+      k for k, (exp, _) in _PROFILE_VERSION_CACHE.items() if exp <= now
+    ]
+    for expired_key in expired:
+      _PROFILE_VERSION_CACHE.pop(expired_key, None)
+    while len(_PROFILE_VERSION_CACHE) >= _PROFILE_VERSION_CACHE_MAX_ENTRIES:
+      _PROFILE_VERSION_CACHE.pop(next(iter(_PROFILE_VERSION_CACHE)), None)
+  _PROFILE_VERSION_CACHE[key] = (now + ttl, version)
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+  """Return True when `hostname` refers to the local loopback interface."""
+  if not hostname:
+    return False
+  normalized = hostname.strip().lower().rstrip(".")
+  if normalized == "localhost" or normalized.endswith(".localhost"):
+    return True
+  try:
+    return ipaddress.ip_address(normalized).is_loopback
+  except ValueError:
+    return False
 
 
 class CommonHeaders(BaseModel):
@@ -128,7 +164,7 @@ async def verify_signature(request: Request) -> None:
     logger.debug("No request signature present; skipping verification")
     return
 
-  match = re.search(r'profile="([^"]+)"', headers.get("ucp-agent", ""))
+  match = _PROFILE_URL_RE.search(headers.get("ucp-agent", ""))
   if not match:
     exc = ucp_signing.SignatureError(
       "signature_invalid",
@@ -180,8 +216,11 @@ async def common_headers(
   request_id: str = Header(...),
 ) -> CommonHeaders:
   """Extract and validate common headers, verifying any request signature."""
-  await validate_ucp_headers(ucp_agent)
+  # Verify request signatures before version negotiation so enforced mode
+  # rejects unsigned/invalid requests and disallowed signer URLs before any
+  # outbound profile fetch for version negotiation.
   await verify_signature(request)
+  await validate_ucp_headers(ucp_agent, request_hostname=request.url.hostname)
   return CommonHeaders(
     x_api_key=x_api_key,
     ucp_agent=ucp_agent,
@@ -190,37 +229,58 @@ async def common_headers(
   )
 
 
-async def _fetch_agent_profile_version(profile_url: str) -> str | None:
+async def _fetch_agent_profile_version(
+  profile_url: str, *, request_hostname: str | None = None
+) -> str | None:
   """Fetch and cache `ucp.version` from the platform's UCP-Agent profile.
 
-  Returns the declared version string when the profile is reachable and
-  carries a non-blank string `ucp.version`, or None when the URL is
-  malformed, unreachable, or omits `ucp.version`.
+  Enforces the same URL and SSRF checks as ``ucp_signing`` (permitting a
+  loopback target when ``--allow_insecure_profile_urls`` is enabled or when
+  the incoming request itself targets the loopback interface, matching
+  overview/index.md Fetching rule 7). Returns the trimmed version string
+  when the profile is reachable and carries a non-blank string
+  ``ucp.version``, or None when disallowed, unreachable, or missing.
   """
-  cached = _PROFILE_VERSION_CACHE.get(profile_url)
+  allow_insecure = bool(config.FLAGS.allow_insecure_profile_urls)
+  allow_loopback = _is_loopback_host(request_hostname)
+  cache_key = (profile_url, allow_insecure, allow_loopback)
+
+  cached = _PROFILE_VERSION_CACHE.get(cache_key)
   if cached and cached[0] > time.monotonic():
     return cached[1]
 
   try:
-    parsed = urlsplit(profile_url)
-    _ = parsed.port
-  except ValueError:
-    logger.warning("Ignoring malformed UCP-Agent profile URL: %r", profile_url)
-    return None
-  if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    ucp_signing._assert_profile_url_allowed(
+      profile_url,
+      allow_insecure=allow_insecure,
+      allow_loopback=allow_loopback,
+    )
+  except ucp_signing.SignatureError as exc:
     logger.warning(
-      "Ignoring unsupported UCP-Agent profile URL: %r", profile_url
+      "Skipping UCP-Agent profile fetch for version negotiation (%s: %s)",
+      exc.code,
+      exc.message,
+    )
+    _cache_profile_version(
+      cache_key, None, _PROFILE_VERSION_NEGATIVE_CACHE_TTL_SECONDS
     )
     return None
 
+  # Construct the client outside the try block (matching ucp_signing.py) so a
+  # malformed server proxy environment variable surfaces loudly rather than
+  # being swallowed as a client fetch failure.
+  client = httpx.AsyncClient(follow_redirects=False)
   try:
-    async with httpx.AsyncClient(follow_redirects=False) as client:
+    async with client:
       response = await client.get(profile_url, timeout=2.0)
   except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
     logger.warning(
       "Could not fetch UCP-Agent profile %s for version negotiation: %s",
       profile_url,
       exc,
+    )
+    _cache_profile_version(
+      cache_key, None, _PROFILE_VERSION_NEGATIVE_CACHE_TTL_SECONDS
     )
     return None
 
@@ -230,6 +290,9 @@ async def _fetch_agent_profile_version(profile_url: str) -> str | None:
       profile_url,
       response.status_code,
     )
+    _cache_profile_version(
+      cache_key, None, _PROFILE_VERSION_NEGATIVE_CACHE_TTL_SECONDS
+    )
     return None
 
   try:
@@ -238,21 +301,27 @@ async def _fetch_agent_profile_version(profile_url: str) -> str | None:
     logger.warning(
       "UCP-Agent profile %s is not valid JSON: %s", profile_url, exc
     )
+    _cache_profile_version(
+      cache_key, None, _PROFILE_VERSION_NEGATIVE_CACHE_TTL_SECONDS
+    )
     return None
 
   ucp = document.get("ucp") if isinstance(document, dict) else None
-  version = ucp.get("version") if isinstance(ucp, dict) else None
-  if not isinstance(version, str) or not version.strip():
+  raw_version = ucp.get("version") if isinstance(ucp, dict) else None
+  if not isinstance(raw_version, str) or not raw_version.strip():
+    _cache_profile_version(
+      cache_key, None, _PROFILE_VERSION_NEGATIVE_CACHE_TTL_SECONDS
+    )
     return None
 
-  _PROFILE_VERSION_CACHE[profile_url] = (
-    time.monotonic() + _PROFILE_VERSION_CACHE_TTL_SECONDS,
-    version,
-  )
+  version = raw_version.strip()
+  _cache_profile_version(cache_key, version, _PROFILE_VERSION_CACHE_TTL_SECONDS)
   return version
 
 
-async def validate_ucp_headers(ucp_agent: str):
+async def validate_ucp_headers(
+  ucp_agent: str, *, request_hostname: str | None = None
+):
   """Validate UCP headers and version negotiation."""
   server_version = config.get_server_version()
   try:
@@ -268,7 +337,9 @@ async def validate_ucp_headers(ucp_agent: str):
   agent_version: str | None = None
   profile_match = _PROFILE_URL_RE.search(ucp_agent)
   if profile_match:
-    agent_version = await _fetch_agent_profile_version(profile_match.group(1))
+    agent_version = await _fetch_agent_profile_version(
+      profile_match.group(1), request_hostname=request_hostname
+    )
 
   if agent_version is None:
     version_match = re.search(

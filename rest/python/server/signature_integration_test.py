@@ -43,9 +43,11 @@ class _ProfileHandler(http.server.BaseHTTPRequestHandler):
   """Serve signer profiles from an in-memory routing table."""
 
   routes: dict = {}
+  hits: list[str] = []
 
   def do_GET(self) -> None:  # noqa: N802 (http.server API)
     """Return the configured status and body for the requested path."""
+    self.hits.append(self.path)
     entry = self.routes.get(self.path)
     if entry is None:
       self.send_response(404)
@@ -102,6 +104,7 @@ class _SigTestBase(IntegrationTest):
     good = json.dumps(
       {"ucp": {"version": version}, "signing_keys": [agent_jwk, rsa_jwk]}
     ).encode()
+    _ProfileHandler.hits = []
     _ProfileHandler.routes = {
       "/profile.json": (200, good),
       "/keyless.json": (200, json.dumps({"ucp": {}}).encode()),
@@ -470,11 +473,12 @@ class EnforcedModeTest(_SigTestBase):
     self._assert_error(response, 422, "profile_malformed")
 
   def test_http_profile_without_carveout(self) -> None:
-    """With the carve-out off, an http profile URL is rejected."""
+    """With the carve-out off, an http profile URL is rejected without fetch."""
     config.FLAGS.allow_insecure_profile_urls = False
     with self.client:
       response, _, _ = self._post_signed("insecure_1")
     self._assert_error(response, 400, "invalid_profile_url")
+    self.assertEqual(_ProfileHandler.hits, [])
 
   def test_multi_signature_one_valid(self) -> None:
     """A request with one bad and one valid signature is accepted."""

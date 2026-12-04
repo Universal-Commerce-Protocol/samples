@@ -875,7 +875,9 @@ def clear_key_cache() -> None:
   _KEY_CACHE.clear()
 
 
-def _assert_profile_url_allowed(url: str, allow_insecure: bool) -> None:
+def _assert_profile_url_allowed(
+  url: str, allow_insecure: bool, *, allow_loopback: bool = False
+) -> None:
   """Reject profile URLs that violate the spec's transport and SSRF rules.
 
   NOTE: This check is vulnerable to DNS rebinding (TOCTOU) because the IP
@@ -888,6 +890,11 @@ def _assert_profile_url_allowed(url: str, allow_insecure: bool) -> None:
     allow_insecure: When True, permit ``http`` and loopback/private hosts. This
       exists only for localhost demos and CI, mirroring the official
       conformance harness, and must never be enabled against real agents.
+    allow_loopback: When True, permit a loopback target over ``http`` or
+      ``https`` while still rejecting private, link-local, reserved, and
+      non-loopback plaintext ``http`` targets (overview/index.md, Profile
+      Requirements -> Fetching rule 7, when the server itself runs on the
+      loopback interface).
 
   Raises:
     SignatureError: ``invalid_profile_url`` when the URL is malformed, not
@@ -906,7 +913,7 @@ def _assert_profile_url_allowed(url: str, allow_insecure: bool) -> None:
       "invalid_profile_url", 400, f"Profile URL is malformed: {url!r}"
     ) from exc
   if split.scheme != "https" and not (
-    allow_insecure and split.scheme == "http"
+    (allow_insecure or allow_loopback) and split.scheme == "http"
   ):
     raise SignatureError(
       "invalid_profile_url", 400, f"Profile URL must be HTTPS: {url!r}"
@@ -922,8 +929,11 @@ def _assert_profile_url_allowed(url: str, allow_insecure: bool) -> None:
     )
   if allow_insecure:
     return
+  default_port = 443 if split.scheme == "https" else 80
   try:
-    infos = socket.getaddrinfo(host, port or 443, proto=socket.IPPROTO_TCP)
+    infos = socket.getaddrinfo(
+      host, port or default_port, proto=socket.IPPROTO_TCP
+    )
   except UnicodeError as exc:
     raise SignatureError(
       "invalid_profile_url", 400, f"Profile URL host is malformed: {host!r}"
@@ -934,6 +944,14 @@ def _assert_profile_url_allowed(url: str, allow_insecure: bool) -> None:
     ) from exc
   for info in infos:
     addr = ipaddress.ip_address(info[4][0])
+    if allow_loopback and addr.is_loopback:
+      continue
+    if split.scheme == "http":
+      raise SignatureError(
+        "invalid_profile_url",
+        400,
+        f"Plaintext HTTP profile URL must resolve to loopback: {addr}",
+      )
     if (
       addr.is_private
       or addr.is_loopback

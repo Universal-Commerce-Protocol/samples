@@ -2027,106 +2027,228 @@ class IntegrationTest(absltest.TestCase):
     """Version negotiation reads ucp.version from the UCP-Agent profile."""
     compatible_url = "https://agent.example/profiles/compatible.json"
     unsupported_url = "https://agent.example/profiles/unsupported.json"
+    padded_url = "https://agent.example/profiles/padded.json"
     invalid_url = "https://agent.example/profiles/invalid.json"
+    redirect_url = "https://agent.example/profiles/redirect.json"
+    redirect_target_url = "https://agent.example/profiles/redirect-target.json"
+    unavailable_url = "https://agent.example/profiles/unavailable.json"
     unsupported_version = "2099-01-01"
 
-    with self.client, respx.mock:
-      respx.get(compatible_url).respond(
-        200,
-        json={
-          "ucp": {
-            "version": app.version,
-            "services": {},
-            "capabilities": {},
-            "payment_handlers": {},
-          }
-        },
-      )
-      respx.get(unsupported_url).respond(
-        200,
-        json={
-          "ucp": {
-            "version": unsupported_version,
-            "services": {},
-            "capabilities": {},
-            "payment_handlers": {},
-          }
-        },
-      )
-      respx.get(invalid_url).respond(
-        200,
-        json={
-          "ucp": {
-            "version": "not-a-date",
-            "services": {},
-            "capabilities": {},
-            "payment_handlers": {},
-          }
-        },
-      )
+    config.FLAGS.allow_insecure_profile_urls = True
+    try:
+      with self.client, respx.mock(assert_all_called=False) as router:
+        router.get(compatible_url).respond(
+          200,
+          json={
+            "ucp": {
+              "version": app.version,
+              "services": {},
+              "capabilities": {},
+              "payment_handlers": {},
+            }
+          },
+        )
+        unsupported_route = router.get(unsupported_url).respond(
+          200,
+          json={
+            "ucp": {
+              "version": unsupported_version,
+              "services": {},
+              "capabilities": {},
+              "payment_handlers": {},
+            }
+          },
+        )
+        router.get(padded_url).respond(
+          200,
+          json={
+            "ucp": {
+              "version": f" {unsupported_version} ",
+              "services": {},
+              "capabilities": {},
+              "payment_handlers": {},
+            }
+          },
+        )
+        router.get(invalid_url).respond(
+          200,
+          json={
+            "ucp": {
+              "version": "not-a-date",
+              "services": {},
+              "capabilities": {},
+              "payment_handlers": {},
+            }
+          },
+        )
+        router.get(redirect_url).respond(
+          302, headers={"Location": redirect_target_url}
+        )
+        redirect_target_route = router.get(redirect_target_url).respond(
+          200, json={"ucp": {"version": unsupported_version}}
+        )
+        router.get(unavailable_url).respond(503, text="unavailable")
 
-      payload = self._create_checkout_payload(
-        "test_profile_version", [("rose", "Red Rose", 1000, 1)]
-      ).model_dump(mode="json", exclude_none=True)
+        payload = self._create_checkout_payload(
+          "test_profile_version", [("rose", "Red Rose", 1000, 1)]
+        ).model_dump(mode="json", exclude_none=True)
 
-      # 1. Compatible version declared in the profile succeeds.
-      headers = self._get_headers(idempotency_key="pv_1", request_id="pv_1")
-      headers["UCP-Agent"] = f'profile="{compatible_url}"'
-      ok_resp = self.client.post(
-        "/checkout-sessions", headers=headers, json=payload
-      )
-      self.assertEqual(ok_resp.status_code, 201, ok_resp.text)
-      self.assertEqual(ok_resp.json()["ucp"]["version"], app.version)
+        # 1. Compatible version declared in the profile succeeds.
+        headers = self._get_headers(idempotency_key="pv_1", request_id="pv_1")
+        headers["UCP-Agent"] = f'profile="{compatible_url}"'
+        ok_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(ok_resp.status_code, 201, ok_resp.text)
+        self.assertEqual(ok_resp.json()["ucp"]["version"], app.version)
 
-      # 2. Unsupported future version in the profile is rejected with 422
-      # and lowercase `version_unsupported` (overview/index.md).
-      headers = self._get_headers(idempotency_key="pv_2", request_id="pv_2")
-      headers["UCP-Agent"] = f'profile="{unsupported_url}"'
-      bad_resp = self.client.post(
-        "/checkout-sessions", headers=headers, json=payload
+        # 2. Unsupported future version in the profile is rejected with 422
+        # and lowercase `version_unsupported` (overview/index.md).
+        headers = self._get_headers(idempotency_key="pv_2", request_id="pv_2")
+        headers["UCP-Agent"] = f'profile="{unsupported_url}"'
+        bad_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(bad_resp.status_code, 422, bad_resp.text)
+        expected = UcpErrorResponse(
+          ucp={"version": app.version, "status": "error"},
+          messages=[
+            UcpMessageError(
+              type=MessageType.ERROR,
+              code="version_unsupported",
+              content=(
+                f"Version {unsupported_version} is not supported. This"
+                f" merchant implements version {app.version}."
+              ),
+              severity=ErrorSeverity.UNRECOVERABLE,
+            )
+          ],
+        )
+        self.assertEqual(
+          UcpErrorResponse.model_validate(bad_resp.json()), expected
+        )
+
+        # 3. Profile version takes precedence over a legacy version= parameter
+        # and is served from the profile version cache (still 1 fetch).
+        headers = self._get_headers(idempotency_key="pv_3", request_id="pv_3")
+        headers["UCP-Agent"] = (
+          f'profile="{unsupported_url}"; version="{app.version}"'
+        )
+        override_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(override_resp.status_code, 422, override_resp.text)
+        self.assertEqual(
+          override_resp.json()["messages"][0]["code"], "version_unsupported"
+        )
+        self.assertEqual(unsupported_route.call_count, 1)
+
+        # 4. Padded version string is trimmed cleanly before formatting errors.
+        headers = self._get_headers(idempotency_key="pv_4", request_id="pv_4")
+        headers["UCP-Agent"] = f'profile="{padded_url}"'
+        padded_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(padded_resp.status_code, 422, padded_resp.text)
+        self.assertEqual(
+          padded_resp.json()["messages"][0]["content"],
+          f"Version {unsupported_version} is not supported. This merchant"
+          f" implements version {app.version}.",
+        )
+
+        # 5. Malformed version string in the profile returns 422.
+        headers = self._get_headers(idempotency_key="pv_5", request_id="pv_5")
+        headers["UCP-Agent"] = f'profile="{invalid_url}"'
+        invalid_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(invalid_resp.status_code, 422, invalid_resp.text)
+        self.assertEqual(
+          invalid_resp.json()["messages"][0]["code"], "VERSION_INVALID_FORMAT"
+        )
+
+        # 6. Redirects are not followed (overview/index.md Fetching rule 2).
+        headers = self._get_headers(idempotency_key="pv_6", request_id="pv_6")
+        headers["UCP-Agent"] = f'profile="{redirect_url}"'
+        redirect_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(redirect_resp.status_code, 201, redirect_resp.text)
+        self.assertEqual(redirect_target_route.call_count, 0)
+
+        # 7. Non-200 responses fall back gracefully without failing the request.
+        headers = self._get_headers(idempotency_key="pv_7", request_id="pv_7")
+        headers["UCP-Agent"] = f'profile="{unavailable_url}"'
+        unavailable_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(
+          unavailable_resp.status_code, 201, unavailable_resp.text
+        )
+    finally:
+      config.FLAGS.allow_insecure_profile_urls = False
+
+  def test_version_negotiation_ssrf_and_loopback_guards(self) -> None:
+    """Disallowed URLs are never fetched; loopback-to-loopback is permitted."""
+    disallowed = (
+      "http://127.0.0.1:8285/profiles/agent.json",
+      "http://169.254.169.254/latest/meta-data/",
+      "https://169.254.169.254/profile.json",
+      "https://10.0.0.1/profile.json",
+      "https://user:pass@agent.example/profile.json",
+    )
+    config.FLAGS.allow_insecure_profile_urls = False
+    with self.client, respx.mock(assert_all_called=False) as router:
+      routes = [router.get(url).respond(200, json={}) for url in disallowed]
+      for idx, url in enumerate(disallowed):
+        headers = self._get_headers(
+          idempotency_key=f"ssrf_{idx}", request_id=f"ssrf_{idx}"
+        )
+        headers["UCP-Agent"] = f'profile="{url}"'
+        # GET exercises common_headers() (verify_signature +
+        # validate_ucp_headers) without invoking extract_webhook_url().
+        resp = self.client.get(
+          "/checkout-sessions/nonexistent", headers=headers
+        )
+        self.assertEqual(resp.status_code, 404, f"{url}: {resp.text}")
+      for url, route in zip(disallowed, routes, strict=True):
+        self.assertEqual(route.call_count, 0, f"Unexpected fetch for {url}")
+
+    # Loopback-to-loopback carve-out (overview/index.md Fetching rule 7):
+    # a request arriving on localhost permits fetching a loopback profile,
+    # while still blocking metadata/private/credential URLs.
+    loopback_url = "http://127.0.0.1:8285/profiles/agent-unsupported.json"
+    with respx.mock(assert_all_called=False) as router:
+      loopback_route = router.get(loopback_url).respond(
+        200, json={"ucp": {"version": "2099-01-01"}}
       )
-      self.assertEqual(bad_resp.status_code, 422, bad_resp.text)
-      expected = UcpErrorResponse(
-        ucp={"version": app.version, "status": "error"},
-        messages=[
-          UcpMessageError(
-            type=MessageType.ERROR,
-            code="version_unsupported",
-            content=(
-              f"Version {unsupported_version} is not supported. This merchant"
-              f" implements version {app.version}."
-            ),
-            severity=ErrorSeverity.UNRECOVERABLE,
+      meta_route = router.get(
+        "http://169.254.169.254/latest/meta-data/"
+      ).respond(200, json={"ucp": {"version": "2099-01-01"}})
+      priv_route = router.get("http://10.0.0.1/profile.json").respond(
+        200, json={"ucp": {"version": "2099-01-01"}}
+      )
+      fetched = asyncio.run(
+        dependencies._fetch_agent_profile_version(
+          loopback_url, request_hostname="localhost"
+        )
+      )
+      self.assertEqual(fetched, "2099-01-01")
+      self.assertEqual(loopback_route.call_count, 1)
+
+      for blocked_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/profile.json",
+        "http://user:pass@127.0.0.1:8285/profile.json",
+      ):
+        result = asyncio.run(
+          dependencies._fetch_agent_profile_version(
+            blocked_url, request_hostname="localhost"
           )
-        ],
-      )
-      self.assertEqual(
-        UcpErrorResponse.model_validate(bad_resp.json()), expected
-      )
-
-      # 3. Profile version takes precedence over a legacy version= parameter.
-      headers = self._get_headers(idempotency_key="pv_3", request_id="pv_3")
-      headers["UCP-Agent"] = (
-        f'profile="{unsupported_url}"; version="{app.version}"'
-      )
-      override_resp = self.client.post(
-        "/checkout-sessions", headers=headers, json=payload
-      )
-      self.assertEqual(override_resp.status_code, 422, override_resp.text)
-      self.assertEqual(
-        override_resp.json()["messages"][0]["code"], "version_unsupported"
-      )
-
-      # 4. Malformed version string in the profile returns 422.
-      headers = self._get_headers(idempotency_key="pv_4", request_id="pv_4")
-      headers["UCP-Agent"] = f'profile="{invalid_url}"'
-      invalid_resp = self.client.post(
-        "/checkout-sessions", headers=headers, json=payload
-      )
-      self.assertEqual(invalid_resp.status_code, 422, invalid_resp.text)
-      self.assertEqual(
-        invalid_resp.json()["messages"][0]["code"], "VERSION_INVALID_FORMAT"
-      )
+        )
+        self.assertIsNone(result, blocked_url)
+      self.assertEqual(meta_route.call_count, 0)
+      self.assertEqual(priv_route.call_count, 0)
 
   def test_profile_includes_cache_control_header(self) -> None:
     """Profiles must be served cacheable (overview.md, profile caching).

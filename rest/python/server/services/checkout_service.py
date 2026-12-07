@@ -79,6 +79,7 @@ from ucp_sdk.models.schemas.shopping.payment_create_request import (
   PaymentCreateRequest,
 )
 from ucp_sdk.models.schemas.shopping.payment import Payment as PaymentResponse
+from ucp_sdk.models.schemas.shopping.types.message_error import MessageError
 from ucp_sdk.models.schemas.shopping.types import order_line_item
 from ucp_sdk.models.schemas.shopping.types.expectation import Expectation
 from ucp_sdk.models.schemas.shopping.types.expectation import (
@@ -801,11 +802,32 @@ class CheckoutService:
     checkout = await self._get_and_validate_checkout(checkout_id)
     self._ensure_modifiable(checkout, "complete")
 
-    # Validate Fulfillment (Required for completion in this implementation)
+    # Not ready_for_complete: place no order, return the current Checkout with
+    # an error Message (a business outcome, so HTTP 200, not a 4xx).
     if not self._has_fulfillment_selection(checkout):
-      raise InvalidRequestError(
-        "Fulfillment address and option must be selected before completion."
+      checkout.messages = [
+        *(checkout.messages or []),
+        MessageError(
+          type="error",
+          code="missing",
+          path="$.fulfillment",
+          content=(
+            "Fulfillment address and option must be selected before completion."
+          ),
+          severity="recoverable",
+        ),
+      ]
+      response_body = checkout.model_dump(
+        mode="json", by_alias=True, exclude_none=True
       )
+      cached = await db.commit_with_idempotency(
+        self.transactions_session,
+        idempotency_key,
+        request_hash,
+        200,
+        response_body,
+      )
+      return Checkout(**(cached or response_body))
 
     # Atomic Inventory Reservation + Order Completion
     try:

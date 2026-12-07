@@ -211,13 +211,15 @@ class CompletePaymentOrderTest(absltest.TestCase):
   def test_missing_fulfillment_does_not_process_payment_even_on_retry(
     self,
   ) -> None:
-    """A 400 for missing fulfillment, and its retry, take no payment."""
+    """A refusal for missing fulfillment, and its retry, take no payment."""
     with self.client:
       sid = self._create_checkout(with_fulfillment=False)
       key = str(uuid.uuid4())
       for _ in range(2):  # the original request, then a retry with its key
         r = self._complete(sid, key)
-        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["status"], "incomplete")
+        self.assertNotIn("order", r.json())
         self.assertIn("Fulfillment", r.text)
       self.assertEqual(self.payments.call_count, 0)
 

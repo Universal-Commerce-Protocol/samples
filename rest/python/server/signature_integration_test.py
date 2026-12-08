@@ -473,11 +473,12 @@ class EnforcedModeTest(_SigTestBase):
     self._assert_error(response, 422, "profile_malformed")
 
   def test_http_profile_without_carveout(self) -> None:
-    """With the carve-out off, an http profile URL is rejected."""
+    """With the carve-out off, an http profile URL is rejected without fetch."""
     config.FLAGS.allow_insecure_profile_urls = False
     with self.client:
       response, _, _ = self._post_signed("insecure_1")
     self._assert_error(response, 400, "invalid_profile_url")
+    self.assertEqual(_ProfileHandler.requests, [])
 
   def test_multi_signature_one_valid(self) -> None:
     """A request with one bad and one valid signature is accepted."""

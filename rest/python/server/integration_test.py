@@ -2980,7 +2980,8 @@ class IntegrationTest(absltest.TestCase):
       )
       checkout_id = self.get_resource_id(checkout_data["id"])
 
-      # 2. Attempt complete -> must fail with 400
+      # 2. Attempt complete -> no order; the current Checkout comes back
+      #    with an error Message naming what blocks completion.
       payment_payload = self._create_payment_payload()
       complete_res = self.client.post(
         f"/checkout-sessions/{checkout_id}/complete",
@@ -2989,7 +2990,15 @@ class IntegrationTest(absltest.TestCase):
         ),
         json=payment_payload,
       )
-      self.assertEqual(complete_res.status_code, 400)
+      self.assertEqual(complete_res.status_code, 200, complete_res.text)
+      refused = complete_res.json()
+      self.assertEqual(refused["id"], checkout_data["id"])
+      self.assertEqual(refused["status"], "incomplete")
+      self.assertNotIn("order", refused)
+      errors = [m for m in refused.get("messages", []) if m["type"] == "error"]
+      self.assertEqual(
+        [(m["code"], m["path"]) for m in errors], [("missing", "$.fulfillment")]
+      )
 
       # 3. Update checkout to select destination and option ->
       #    status becomes 'ready_for_complete'
@@ -3617,16 +3626,36 @@ class IntegrationTest(absltest.TestCase):
     _process_payment slices the last four digits of the card number for its
     log line. PaymentCredential admits extra members of any type, so an
     integer number raised TypeError there and the request answered a bare
-    500. The control, a string number, continues into the fulfillment
-    check and is answered with the INVALID_REQUEST envelope.
+    500. The checkout is ready_for_complete, so the request reaches payment.
     """
     with self.client:
       created = self.client.post(
         "/checkout-sessions",
         headers=self._get_headers(idempotency_key="card1", request_id="card1"),
-        json={"line_items": [{"item": {"id": "rose"}, "quantity": 1}]},
+        json={
+          "line_items": [{"item": {"id": "rose"}, "quantity": 1}],
+          "fulfillment": {
+            "methods": [
+              {
+                "id": "method_1",
+                "type": "shipping",
+                "line_item_ids": ["rose"],
+                "destinations": [{"id": "dest_1", "address_country": "US"}],
+                "selected_destination_id": "dest_1",
+                "groups": [
+                  {
+                    "id": "group_1",
+                    "line_item_ids": ["rose"],
+                    "selected_option_id": "std-ship",
+                  }
+                ],
+              }
+            ]
+          },
+        },
       )
       self.assertEqual(created.status_code, 201, created.text)
+      self.assertEqual(created.json()["status"], "ready_for_complete")
       checkout_id = self.get_resource_id(created.json()["id"])
       response = self.client.post(
         f"/checkout-sessions/{checkout_id}/complete",

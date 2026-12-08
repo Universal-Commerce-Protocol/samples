@@ -178,18 +178,15 @@ async def verify_signature(request: Request) -> None:
 
   body = await request.body()
   try:
-    keys = await ucp_signing.fetch_signing_keys(
-      match.group(1),
-      allow_insecure=config.FLAGS.allow_insecure_profile_urls,
-    )
-    keyid = ucp_signing.verify_request(
+    keyid = await ucp_signing.verify_request_from_profile(
       request.method,
       headers.get("host", ""),
       request.url.path,
       request.url.query,
       headers,
       body,
-      keys,
+      match.group(1),
+      allow_insecure=config.FLAGS.allow_insecure_profile_urls,
     )
   except ucp_signing.SignatureError as exc:
     if enforcing:

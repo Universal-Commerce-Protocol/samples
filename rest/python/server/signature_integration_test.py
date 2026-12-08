@@ -43,11 +43,11 @@ class _ProfileHandler(http.server.BaseHTTPRequestHandler):
   """Serve signer profiles from an in-memory routing table."""
 
   routes: dict = {}
-  hits: list[str] = []
+  requests: list[str] = []
 
   def do_GET(self) -> None:  # noqa: N802 (http.server API)
     """Return the configured status and body for the requested path."""
-    self.hits.append(self.path)
+    self.requests.append(self.path)
     entry = self.routes.get(self.path)
     if entry is None:
       self.send_response(404)
@@ -104,11 +104,11 @@ class _SigTestBase(IntegrationTest):
     good = json.dumps(
       {"ucp": {"version": version}, "signing_keys": [agent_jwk, rsa_jwk]}
     ).encode()
-    _ProfileHandler.hits = []
     _ProfileHandler.routes = {
       "/profile.json": (200, good),
       "/keyless.json": (200, json.dumps({"ucp": {}}).encode()),
     }
+    _ProfileHandler.requests = []
     self.server = http.server.ThreadingHTTPServer(
       ("127.0.0.1", 0), _ProfileHandler
     )
@@ -478,7 +478,7 @@ class EnforcedModeTest(_SigTestBase):
     with self.client:
       response, _, _ = self._post_signed("insecure_1")
     self._assert_error(response, 400, "invalid_profile_url")
-    self.assertEqual(_ProfileHandler.hits, [])
+    self.assertEqual(_ProfileHandler.requests, [])
 
   def test_multi_signature_one_valid(self) -> None:
     """A request with one bad and one valid signature is accepted."""
@@ -514,6 +514,53 @@ class EnforcedModeTest(_SigTestBase):
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
       )
     self._assert_error(response, 401, "signature_missing")
+
+  def test_rotated_kid_refreshes_once_and_rate_limits_origin(self) -> None:
+    """Fetching Rule 6: rotated kid triggers one refresh; spam is capped."""
+    rotated_key = ec.generate_private_key(ec.SECP256R1())
+    rotated_kid = "rotated-agent-key"
+    rotated_jwk = ucp_signing.jwk_from_public_key(
+      rotated_key.public_key(), rotated_kid
+    )
+    agent_jwk = ucp_signing.jwk_from_public_key(
+      self.agent_key.public_key(), self.agent_kid
+    )
+    version = config.get_server_version()
+    mcp_body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+    def post_mcp(*, key=None, kid: str | None = None):
+      headers = self._signed_headers("POST", "/mcp", mcp_body, key=key, kid=kid)
+      return self.client.post("/mcp", headers=headers, content=mcp_body)
+
+    with self.client:
+      # Populate the profile cache under the initial key (1 GET), then serve a
+      # second signed request straight from cache (0 additional GETs).
+      self.assertEqual(post_mcp().status_code, 200)
+      self.assertEqual(post_mcp().status_code, 200)
+      self.assertEqual(_ProfileHandler.requests, ["/profile.json"])
+
+      # Rotate the published profile and sign with the new key: single refresh.
+      _ProfileHandler.routes["/profile.json"] = (
+        200,
+        json.dumps(
+          {
+            "ucp": {"version": version},
+            "signing_keys": [agent_jwk, rotated_jwk],
+          }
+        ).encode(),
+      )
+      response = post_mcp(key=rotated_key, kid=rotated_kid)
+      self.assertEqual(response.status_code, 200, response.text)
+      self.assertEqual(
+        _ProfileHandler.requests, ["/profile.json", "/profile.json"]
+      )
+
+      # Subsequent unknown kids within the 60s origin floor must not re-fetch.
+      for i in range(3):
+        self._assert_error(post_mcp(kid=f"unknown-{i}"), 401, "key_not_found")
+      self.assertEqual(
+        _ProfileHandler.requests, ["/profile.json", "/profile.json"]
+      )
 
 
 def _resolver(body: bytes, headers: dict, port: int):

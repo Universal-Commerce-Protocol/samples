@@ -265,8 +265,9 @@ async def _fetch_agent_profile(
   loopback target when ``--allow_insecure_profile_urls`` is enabled or when
   the incoming request itself targets the loopback interface, matching
   overview/index.md Fetching rule 7). Returns the trimmed version string
-  when the profile is reachable and carries a non-blank string
-  ``ucp.version``, or None when disallowed, unreachable, or missing.
+  and capability names when the profile is reachable and carries a
+  non-blank string ``ucp.version``, or None when disallowed, unreachable,
+  or missing.
   """
   allow_insecure = bool(config.FLAGS.allow_insecure_profile_urls)
   allow_loopback = _is_loopback_host(request_hostname)

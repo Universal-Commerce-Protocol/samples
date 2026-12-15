@@ -17,8 +17,8 @@
 The discount extension (discount.md) lets the business reject a submitted code
 via messages[] with `discount_code_already_applied`, and totals[] carries the
 signed effect of each discount. These helpers keep a repeated code from being
-applied more than once and keep a fixed-amount discount from pushing the
-running total below zero.
+applied more than once and keep a fixed-amount or percentage discount from
+pushing the running total below zero.
 """
 
 from typing import Any
@@ -33,6 +33,17 @@ ALREADY_APPLIED = "discount_code_already_applied"
 def fixed_amount_discount(value: int, remaining_total: int) -> int:
   """Cap a fixed-amount discount at what is left of the running total."""
   return max(0, min(value, remaining_total))
+
+
+def percentage_discount(percent: int, remaining_total: int) -> int:
+  """Apply a percentage, capped at what is left of the running total.
+
+  A value over 100 (or below 0) in the discount table would otherwise drive
+  the total negative (or raise it), so the result is clamped to
+  [0, remaining_total].
+  """
+  amount = int(remaining_total * (percent / 100))
+  return max(0, min(amount, remaining_total))
 
 
 def already_applied_warning(code: str, index: int) -> MessageWarning:

@@ -876,6 +876,65 @@ class CartIntegrationTest(IntegrationTest):
       self.assertEqual(self._amounts(cart.totals, "total"), [0])
       self.assertEqual(cart.discounts.applied[0].amount, 2000)
 
+  def test_cart_percentage_discount_over_100_never_goes_below_zero(
+    self,
+  ) -> None:
+    """A percentage over 100 in the discount table is capped at the total."""
+    self._seed_discounts(
+      db.Discount(
+        code="OVER150", type="percentage", value=150, description="150% Off"
+      )
+    )
+
+    with self.client:
+      payload = self._create_cart_payload([("rose", 2)])
+      response = self.client.post(
+        "/carts",
+        headers=self._get_headers(
+          idempotency_key="cart_pct_cap_1", request_id="rpctcap1"
+        ),
+        json=payload.model_dump(mode="json", exclude_none=True),
+      )
+      self.assertEqual(response.status_code, 201)
+      cart_id = Cart.model_validate(response.json()).id
+
+      cart = self._put_cart_codes(cart_id, ["OVER150"], "cart_pct_cap_2")
+
+      self.assertEqual(self._amounts(cart.totals, "subtotal"), [2000])
+      self.assertEqual(self._amounts(cart.totals, "discount"), [-2000])
+      self.assertEqual(self._amounts(cart.totals, "total"), [0])
+      self.assertEqual(cart.discounts.applied[0].amount, 2000)
+
+  def test_checkout_percentage_discount_over_100_never_goes_below_zero(
+    self,
+  ) -> None:
+    """A direct checkout with an over-100 percentage stays at a zero total."""
+    self._seed_discounts(
+      db.Discount(
+        code="OVER150", type="percentage", value=150, description="150% Off"
+      )
+    )
+
+    with self.client:
+      payload = self._create_checkout_payload(
+        "test_checkout_pct_cap", [("rose", "Red Rose", 1000, 1)]
+      )
+      body = payload.model_dump(mode="json", exclude_none=True)
+      body["discounts"] = {"codes": ["OVER150"]}
+      response = self.client.post(
+        "/checkout-sessions",
+        headers=self._get_headers(idempotency_key="cpct_1", request_id="cpct1"),
+        json=body,
+      )
+      self.assertEqual(response.status_code, 201, response.text)
+      checkout = TestCheckout.model_validate(response.json())
+      self.assertEqual(self._amounts(checkout.totals, "total"), [0])
+      self.assertEqual(checkout.discounts.applied[0].amount, 1000)
+      totals = {e.type: e.amount for e in checkout.totals}
+      self.assertEqual(
+        sum(a for t, a in totals.items() if t != "total"), totals["total"]
+      )
+
   def test_checkout_from_cart_with_repeated_codes_stays_non_negative(
     self,
   ) -> None:

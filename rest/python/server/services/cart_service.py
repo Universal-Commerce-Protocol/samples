@@ -407,7 +407,10 @@ class CartService:
 
           discount_amount = 0
           if discount_obj.type == "percentage":
-            discount_amount = int(grand_total * (discount_obj.value / 100))
+            # Capped like fixed amounts: never discount past zero.
+            discount_amount = discount_rules.percentage_discount(
+              discount_obj.value, grand_total
+            )
           elif discount_obj.type == "fixed_amount":
             # Never discount past zero: the total stays non-negative.
             discount_amount = discount_rules.fixed_amount_discount(

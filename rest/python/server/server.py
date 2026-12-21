@@ -24,6 +24,7 @@ from exceptions import UcpError, UcpErrorResponse, UcpMessageError
 from fastapi import FastAPI
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.responses import JSONResponse
 import generated_routes.ucp_routes
 from routes.discovery import router as discovery_router
@@ -94,6 +95,43 @@ async def request_validation_exception_handler(
   return JSONResponse(
     status_code=422,
     content=error_response.model_dump(mode="json"),
+  )
+
+
+_HTTP_ERROR_CODES = {
+  404: "RESOURCE_NOT_FOUND",
+  405: "METHOD_NOT_ALLOWED",
+}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+  """Answer framework HTTP errors (unknown route, wrong method) in the envelope.
+
+  Starlette raises these before any route runs, for example a request to a
+  path the server does not serve or a method an endpoint does not allow.
+  Without this handler they use the default {"detail": ...} body, so a
+  platform sees a different error shape than for every other rejection.
+  """
+  del request  # Unused.
+  error_response = UcpErrorResponse(
+    ucp={
+      "version": config.get_server_version(),
+      "status": "error",
+    },
+    messages=[
+      UcpMessageError(
+        type=MessageType.ERROR,
+        code=_HTTP_ERROR_CODES.get(exc.status_code, "INVALID_REQUEST"),
+        content=str(exc.detail),
+        severity=ErrorSeverity.UNRECOVERABLE,
+      )
+    ],
+  )
+  return JSONResponse(
+    status_code=exc.status_code,
+    content=error_response.model_dump(mode="json"),
+    headers=getattr(exc, "headers", None),
   )
 
 

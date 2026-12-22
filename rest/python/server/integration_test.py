@@ -2329,6 +2329,52 @@ class IntegrationTest(absltest.TestCase):
       )
       self.assertEqual(updated.status_code, 200, f"Response: {updated.text}")
 
+  def _send_rose_lines(
+    self, method: str, url: str, *quantities: int
+  ) -> httpx.Response:
+    """Send a checkout with one rose line per quantity (5 in stock)."""
+    line_items = [
+      {"item": {"id": "rose"}, "quantity": quantity} for quantity in quantities
+    ]
+    return self.client.request(
+      method,
+      url,
+      headers=self._get_headers(),
+      json={"line_items": line_items},
+    )
+
+  def test_stock_check_adds_up_lines_of_the_same_item(self) -> None:
+    """Create and update reject split lines that together exceed the stock."""
+    with self.client:
+      created = self._send_rose_lines("POST", "/checkout-sessions", 1)
+      self.assertEqual(created.status_code, 201, created.text)
+      checkout_url = f"/checkout-sessions/{created.json()['id']}"
+
+      for method, url in (
+        ("POST", "/checkout-sessions"),
+        ("PUT", checkout_url),
+      ):
+        with self.subTest(method=method):
+          response = self._send_rose_lines(method, url, 3, 3)
+          self.assertEqual(response.status_code, 400, response.text)
+          self.assertIn(
+            "Insufficient stock", response.json()["messages"][0]["content"]
+          )
+
+  def test_split_lines_within_stock_are_accepted(self) -> None:
+    """Split lines that use exactly the stock pass and stay separate."""
+    with self.client:
+      created = self._send_rose_lines("POST", "/checkout-sessions", 3, 2)
+      self.assertEqual(created.status_code, 201, created.text)
+      checkout_url = f"/checkout-sessions/{created.json()['id']}"
+      updated = self._send_rose_lines("PUT", checkout_url, 2, 3)
+      self.assertEqual(updated.status_code, 200, updated.text)
+      for response, expected in ((created, [3, 2]), (updated, [2, 3])):
+        self.assertEqual(
+          [line["quantity"] for line in response.json()["line_items"]],
+          expected,
+        )
+
   def test_create_assigns_id_server_side(self) -> None:
     """A create carrying a non-string top-level `id` must not 500.
 

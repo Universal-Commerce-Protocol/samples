@@ -812,6 +812,11 @@ class CheckoutService:
     )
 
     checkout = await self._get_and_validate_checkout(checkout_id)
+    # The read above waits for a concurrent writer, so the first request with
+    # this key may have finished since the check at the top.
+    replay = await self._replayed_checkout(idempotency_key, request_hash)
+    if replay is not None:
+      return replay
     self._ensure_modifiable(checkout, "complete")
 
     # Not ready_for_complete: place no order, return the current Checkout with
@@ -1275,6 +1280,11 @@ class CheckoutService:
     )
 
     checkout = await self._get_and_validate_checkout(checkout_id)
+    # The read above waits for a concurrent writer, so the first request with
+    # this key may have finished since the check at the top.
+    replay = await self._replayed_checkout(idempotency_key, request_hash)
+    if replay is not None:
+      return replay
     self._ensure_modifiable(checkout, "cancel")
 
     checkout.status = CheckoutStatus.CANCELED
@@ -1337,6 +1347,21 @@ class CheckoutService:
     if not data:
       raise ResourceNotFoundError("Checkout session not found")
     return Checkout(**data)
+
+  async def _replayed_checkout(
+    self, idempotency_key: str, request_hash: str
+  ) -> Checkout | None:
+    """Return the stored response for a duplicate request, if there is one."""
+    record = await db.get_idempotency_record(
+      self.transactions_session, idempotency_key
+    )
+    if record is None:
+      return None
+    if record.request_hash != request_hash:
+      raise IdempotencyConflictError(
+        "Idempotency key reused with different parameters"
+      )
+    return Checkout(**record.response_body)
 
   def _ensure_modifiable(self, checkout: Checkout, action: str) -> None:
     """Ensure that the checkout is in a state that allows modification."""

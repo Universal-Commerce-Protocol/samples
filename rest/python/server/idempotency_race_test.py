@@ -50,6 +50,8 @@ import dependencies
 import httpx
 from server.server import app
 from sqlalchemy import delete
+from sqlalchemy import func
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import sessionmaker
@@ -90,9 +92,22 @@ CHECKOUT_BODY = {
   },
 }
 
+COMPLETE_BODY = {
+  "payment": {
+    "instruments": [
+      {
+        "id": "instr_1",
+        "handler_id": "mock_payment_handler",
+        "type": "card",
+        "credential": {"type": "token", "token": "success_token"},
+      }
+    ]
+  }
+}
+
 
 class IdempotencyRaceTest(absltest.TestCase):
-  """Eight concurrent creates under one Idempotency-Key."""
+  """Eight concurrent writes under one Idempotency-Key."""
 
   def setUp(self) -> None:
     """Only the temporary directory and the dependency overrides.
@@ -272,6 +287,90 @@ class IdempotencyRaceTest(absltest.TestCase):
       "every loser must see 409 idempotency_conflict; got "
       f"{self._summary(responses)}",
     )
+
+  def _run_final_race(
+    self, action: str, bodies: list[dict]
+  ) -> tuple[list[httpx.Response], int, int]:
+    """Race one key on complete or cancel of a single ready checkout.
+
+    Returns the responses, the number of orders placed and the stock left.
+    """
+
+    async def scenario() -> tuple[list[httpx.Response], int, int]:
+      await self._prepare()
+      try:
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(
+          transport=transport, base_url="http://samples.test"
+        ) as client:
+          created = await client.post(
+            "/checkout-sessions",
+            headers=self._headers(str(uuid.uuid4())),
+            json=CHECKOUT_BODY,
+          )
+          self.assertEqual(created.status_code, 201, created.text)
+          self.assertEqual(created.json()["status"], "ready_for_complete")
+          url = f"/checkout-sessions/{created.json()['id']}/{action}"
+          key = f"race-{uuid.uuid4()}"
+          responses = await asyncio.gather(
+            *(
+              client.post(url, headers=self._headers(key), json=body)
+              for body in bodies
+            )
+          )
+        async with self.transactions_session_factory() as session:
+          orders = await session.scalar(
+            select(func.count()).select_from(db.Order)
+          )
+          stock = await db.get_inventory(session, "rose")
+        return responses, orders, stock
+      finally:
+        await self._dispose()
+
+    return asyncio.run(scenario())
+
+  def test_identical_completes_all_return_the_one_order(self) -> None:
+    """A complete retried while the first is running gets the same order."""
+    responses, orders, stock = self._run_final_race(
+      "complete", [copy.deepcopy(COMPLETE_BODY) for _ in range(RACERS)]
+    )
+
+    self.assertEqual(
+      [r.status_code for r in responses],
+      [200] * RACERS,
+      f"every identical retry must be 200; got {self._summary(responses)}",
+    )
+    self.assertLen({r.json()["order"]["id"] for r in responses}, 1)
+    self.assertEqual(orders, 1)
+    self.assertEqual(stock, 99)
+
+  def test_different_completes_conflict_on_the_key(self) -> None:
+    """A racing complete with another payload is an idempotency conflict."""
+    bodies = []
+    for i in range(RACERS):
+      body = copy.deepcopy(COMPLETE_BODY)
+      body["payment"]["instruments"][0]["id"] = f"instr_{i}"
+      bodies.append(body)
+    responses, orders, _ = self._run_final_race("complete", bodies)
+
+    conflicts = [r for r in responses if r.status_code == 409]
+    self.assertLen(conflicts, RACERS - 1, self._summary(responses))
+    for r in conflicts:
+      self.assertEqual(r.json()["messages"][0]["code"], "IDEMPOTENCY_CONFLICT")
+    self.assertEqual(orders, 1)
+
+  def test_identical_cancels_all_return_canceled(self) -> None:
+    """A cancel retried while the first is running is answered the same."""
+    responses, orders, stock = self._run_final_race("cancel", [{}] * RACERS)
+
+    self.assertEqual(
+      [r.status_code for r in responses],
+      [200] * RACERS,
+      f"every identical retry must be 200; got {self._summary(responses)}",
+    )
+    self.assertEqual({r.json()["status"] for r in responses}, {"canceled"})
+    self.assertEqual(orders, 0)
+    self.assertEqual(stock, 100)
 
 
 if __name__ == "__main__":

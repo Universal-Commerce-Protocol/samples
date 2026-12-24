@@ -41,6 +41,7 @@ import copy
 from pathlib import Path
 import shutil
 import tempfile
+from unittest import mock
 import uuid
 
 from absl import flags
@@ -371,6 +372,47 @@ class IdempotencyRaceTest(absltest.TestCase):
     self.assertEqual({r.json()["status"] for r in responses}, {"canceled"})
     self.assertEqual(orders, 0)
     self.assertEqual(stock, 100)
+
+  def test_cart_cancel_retry_after_the_cart_is_gone(self) -> None:
+    """A retry that misses the record, then the cart, gets the cached cart."""
+    get_cart_session = db.get_cart_session
+
+    async def scenario() -> tuple[httpx.Response, httpx.Response]:
+      await self._prepare()
+      try:
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(
+          transport=transport, base_url="http://samples.test"
+        ) as client:
+          created = await client.post(
+            "/carts",
+            headers=self._headers(str(uuid.uuid4())),
+            json={"line_items": [{"item": {"id": "rose"}, "quantity": 1}]},
+          )
+          self.assertEqual(created.status_code, 201, created.text)
+          url = f"/carts/{created.json()['id']}/cancel"
+          key = f"race-{uuid.uuid4()}"
+          first = []
+
+          async def finish_first_request(*args):
+            # The retry has found no record. Let the first request run to its
+            # end here, before the retry looks for the cart.
+            if not first:
+              first.append(None)
+              first[0] = await client.post(url, headers=self._headers(key))
+            return await get_cart_session(*args)
+
+          with mock.patch.object(db, "get_cart_session", finish_first_request):
+            retry = await client.post(url, headers=self._headers(key))
+        return first[0], retry
+      finally:
+        await self._dispose()
+
+    first, retry = asyncio.run(scenario())
+
+    self.assertEqual(first.status_code, 200, first.text)
+    self.assertEqual(retry.status_code, 200, retry.text)
+    self.assertEqual(retry.json(), first.json())
 
 
 if __name__ == "__main__":

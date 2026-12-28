@@ -332,6 +332,11 @@ class CartService:
       self.transactions_session, cart_id
     )
     if not existing_data or is_cart_expired(existing_data):
+      # The first request with this key deletes the cart, and it may have
+      # finished since the check at the top.
+      replay = await self._replayed_cart(idempotency_key, request_hash)
+      if replay is not None:
+        return replay
       raise ResourceNotFoundError(f"Cart session {cart_id} not found")
     cart = Cart(**existing_data)
 
@@ -355,6 +360,21 @@ class CartService:
     if cached is not None:
       return Cart(**cached)
     return cart
+
+  async def _replayed_cart(
+    self, idempotency_key: str, request_hash: str
+  ) -> Cart | None:
+    """Return the stored response for a duplicate request, if there is one."""
+    record = await db.get_idempotency_record(
+      self.transactions_session, idempotency_key
+    )
+    if record is None:
+      return None
+    if record.request_hash != request_hash:
+      raise IdempotencyConflictError(
+        "Idempotency key reused with different parameters"
+      )
+    return Cart(**record.response_body)
 
   async def _enrich_and_recalculate(self, cart: Cart) -> None:
     """Enrich cart items from catalog and recalculate subtotals and totals."""

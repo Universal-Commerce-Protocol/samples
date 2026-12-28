@@ -2040,6 +2040,8 @@ class IntegrationTest(absltest.TestCase):
     redirect_url = "https://agent.example/profiles/redirect.json"
     redirect_target_url = "https://agent.example/profiles/redirect-target.json"
     unavailable_url = "https://agent.example/profiles/unavailable.json"
+    cart_only_url = "https://agent.example/profiles/cart-only.json"
+    old_checkout_url = "https://agent.example/profiles/old-checkout.json"
     unsupported_version = "2099-01-01"
 
     config.FLAGS.allow_insecure_profile_urls = True
@@ -2096,6 +2098,32 @@ class IntegrationTest(absltest.TestCase):
           200, json={"ucp": {"version": unsupported_version}}
         )
         router.get(unavailable_url).respond(503, text="unavailable")
+        router.get(cart_only_url).respond(
+          200,
+          json={
+            "ucp": {
+              "version": app.version,
+              "services": {},
+              "capabilities": {
+                "dev.ucp.shopping.cart": [{"version": app.version}]
+              },
+              "payment_handlers": {},
+            }
+          },
+        )
+        router.get(old_checkout_url).respond(
+          200,
+          json={
+            "ucp": {
+              "version": app.version,
+              "services": {},
+              "capabilities": {
+                "dev.ucp.shopping.checkout": [{"version": "2000-01-01"}]
+              },
+              "payment_handlers": {},
+            }
+          },
+        )
 
         payload = self._create_checkout_payload(
           "test_profile_version", [("rose", "Red Rose", 1000, 1)]
@@ -2192,6 +2220,32 @@ class IntegrationTest(absltest.TestCase):
         )
         self.assertEqual(
           unavailable_resp.status_code, 201, unavailable_resp.text
+        )
+
+        # 8. A profile that does not list checkout is not refused for it.
+        headers = self._get_headers(idempotency_key="pv_8", request_id="pv_8")
+        headers["UCP-Agent"] = f'profile="{cart_only_url}"'
+        cart_only_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(cart_only_resp.status_code, 201, cart_only_resp.text)
+
+        # 9. A profile listing checkout at no version this server implements
+        # gets a resourceless 200 `capabilities_incompatible`
+        # (overview/index.md, Request-Time Validation step 3).
+        headers = self._get_headers(idempotency_key="pv_9", request_id="pv_9")
+        headers["UCP-Agent"] = f'profile="{old_checkout_url}"'
+        incompatible_resp = self.client.post(
+          "/checkout-sessions", headers=headers, json=payload
+        )
+        self.assertEqual(
+          incompatible_resp.status_code, 200, incompatible_resp.text
+        )
+        body = incompatible_resp.json()
+        self.assertNotIn("id", body)
+        self.assertEqual(body["ucp"]["status"], "error")
+        self.assertEqual(
+          body["messages"][0]["code"], "capabilities_incompatible"
         )
     finally:
       config.FLAGS.allow_insecure_profile_urls = False

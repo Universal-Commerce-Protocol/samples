@@ -53,9 +53,13 @@ _PROFILE_URL_RE = re.compile(r'(?:^|[;\s,])profile="([^"]+)"')
 _PROFILE_VERSION_CACHE_TTL_SECONDS = 60.0
 _PROFILE_VERSION_NEGATIVE_CACHE_TTL_SECONDS = 15.0
 _PROFILE_VERSION_CACHE_MAX_ENTRIES = 256
+# Each entry is (version, {capability name: versions}); the map is None when
+# the profile lists no readable capabilities.
+_ProfileEntry = tuple[str, dict[str, frozenset[str]] | None]
 _PROFILE_VERSION_CACHE: dict[
-  tuple[str, bool, bool], tuple[float, str | None]
+  tuple[str, bool, bool], tuple[float, _ProfileEntry | None]
 ] = {}
+_CHECKOUT_CAPABILITY = "dev.ucp.shopping.checkout"
 
 
 def clear_profile_version_cache() -> None:
@@ -64,7 +68,7 @@ def clear_profile_version_cache() -> None:
 
 
 def _cache_profile_version(
-  key: tuple[str, bool, bool], version: str | None, ttl: float
+  key: tuple[str, bool, bool], version: _ProfileEntry | None, ttl: float
 ) -> None:
   """Store a positive or negative profile version entry in the bounded cache."""
   now = time.monotonic()
@@ -217,7 +221,11 @@ async def common_headers(
   # rejects unsigned/invalid requests and disallowed signer URLs before any
   # outbound profile fetch for version negotiation.
   await verify_signature(request)
-  await validate_ucp_headers(ucp_agent, request_hostname=request.url.hostname)
+  await validate_ucp_headers(
+    ucp_agent,
+    request_hostname=request.url.hostname,
+    requires_checkout=request.url.path.startswith("/checkout-sessions"),
+  )
   return CommonHeaders(
     x_api_key=x_api_key,
     ucp_agent=ucp_agent,
@@ -229,14 +237,48 @@ async def common_headers(
 async def _fetch_agent_profile_version(
   profile_url: str, *, request_hostname: str | None = None
 ) -> str | None:
-  """Fetch and cache `ucp.version` from the platform's UCP-Agent profile.
+  """Return `ucp.version` from the platform's UCP-Agent profile, or None."""
+  entry = await _fetch_agent_profile(
+    profile_url, request_hostname=request_hostname
+  )
+  return entry[0] if entry else None
+
+
+def _capability_versions(ucp: dict) -> dict[str, frozenset[str]] | None:
+  """Return each listed capability's versions, or None if unreadable."""
+  capabilities = ucp.get("capabilities")
+  if isinstance(capabilities, dict):
+    entries = [
+      (name, e)
+      for name, items in capabilities.items()
+      if isinstance(items, list)
+      for e in items
+    ]
+  elif isinstance(capabilities, list):
+    entries = [(c.get("name"), c) for c in capabilities if isinstance(c, dict)]
+  else:
+    return None
+  versions: dict[str, set[str]] = {}
+  for name, entry in entries:
+    if isinstance(name, str) and isinstance(entry, dict):
+      version = entry.get("version")
+      if isinstance(version, str):
+        versions.setdefault(name, set()).add(version.strip())
+  return {name: frozenset(v) for name, v in versions.items()}
+
+
+async def _fetch_agent_profile(
+  profile_url: str, *, request_hostname: str | None = None
+) -> _ProfileEntry | None:
+  """Fetch and cache `ucp.version` and capability versions from the profile.
 
   Enforces the same URL and SSRF checks as ``ucp_signing`` (permitting a
   loopback target when ``--allow_insecure_profile_urls`` is enabled or when
   the incoming request itself targets the loopback interface, matching
   overview/index.md Fetching rule 7). Returns the trimmed version string
-  when the profile is reachable and carries a non-blank string
-  ``ucp.version``, or None when disallowed, unreachable, or missing.
+  and capability versions when the profile is reachable and carries a
+  non-blank string ``ucp.version``, or None when disallowed, unreachable,
+  or missing.
   """
   allow_insecure = bool(config.FLAGS.allow_insecure_profile_urls)
   allow_loopback = _is_loopback_host(request_hostname)
@@ -311,13 +353,16 @@ async def _fetch_agent_profile_version(
     )
     return None
 
-  version = raw_version.strip()
-  _cache_profile_version(cache_key, version, _PROFILE_VERSION_CACHE_TTL_SECONDS)
-  return version
+  entry = (raw_version.strip(), _capability_versions(ucp))
+  _cache_profile_version(cache_key, entry, _PROFILE_VERSION_CACHE_TTL_SECONDS)
+  return entry
 
 
 async def validate_ucp_headers(
-  ucp_agent: str, *, request_hostname: str | None = None
+  ucp_agent: str,
+  *,
+  request_hostname: str | None = None,
+  requires_checkout: bool = False,
 ):
   """Validate UCP headers and version negotiation."""
   server_version = config.get_server_version()
@@ -332,11 +377,14 @@ async def validate_ucp_headers(
   # parameter when no profile version could be fetched, and otherwise default
   # to the server version.
   agent_version: str | None = None
+  agent_capabilities: dict[str, frozenset[str]] | None = None
   profile_match = _PROFILE_URL_RE.search(ucp_agent)
   if profile_match:
-    agent_version = await _fetch_agent_profile_version(
+    entry = await _fetch_agent_profile(
       profile_match.group(1), request_hostname=request_hostname
     )
+    if entry:
+      agent_version, agent_capabilities = entry
 
   if agent_version is None:
     version_match = re.search(
@@ -357,6 +405,22 @@ async def validate_ucp_headers(
       ),
       code="version_unsupported",
       status_code=422,
+    )
+
+  # Request-Time Validation step 3: refuse only when the platform lists
+  # checkout and shares no version of it; an absent checkout stays lenient.
+  checkout_versions = (agent_capabilities or {}).get(_CHECKOUT_CAPABILITY)
+  if (
+    requires_checkout
+    and checkout_versions
+    and server_version not in checkout_versions
+  ):
+    raise UcpError(
+      "The platform profile lists dev.ucp.shopping.checkout only at"
+      f" {', '.join(sorted(checkout_versions))}; this merchant implements"
+      f" {server_version}.",
+      code="capabilities_incompatible",
+      status_code=200,
     )
 
 

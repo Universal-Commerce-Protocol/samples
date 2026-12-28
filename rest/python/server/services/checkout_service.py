@@ -31,6 +31,7 @@ Key responsibilities include:
 """
 
 import asyncio
+from collections import Counter
 import datetime
 import hashlib
 import json
@@ -1393,10 +1394,14 @@ class CheckoutService:
     checkout: Checkout,
   ) -> None:
     """Validate that all items in the checkout have sufficient stock."""
+    # Lines may repeat an item, so compare its total quantity with the stock.
+    qty_wanted = Counter()
     for line in checkout.line_items:
-      product_id = line.item.id
+      qty_wanted[line.item.id] += line.quantity
+
+    for product_id, quantity in qty_wanted.items():
       qty_avail = await db.get_inventory(self.transactions_session, product_id)
-      if qty_avail is None or qty_avail < line.quantity:
+      if qty_avail is None or qty_avail < quantity:
         raise OutOfStockError(f"Insufficient stock for item {product_id}")
 
   async def _enrich_and_recalculate(
